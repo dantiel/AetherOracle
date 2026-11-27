@@ -675,6 +675,103 @@ instrument :mnemosyne_promote,
  end
  
  
+ instrument :axiom_promote,
+            description: 'Elevate a durable Mnemosyne note to AXIOM status — gesichertes Wissen ' \
+                         'that has settled into an invariant of the project cosmos. Axioms are the ' \
+                         'seed atoms from which emergent skills crystallize (several axioms sharing ' \
+                         'tags or a context form a SKILL). Preserves content/links/tags.',
+            params: { note_id: { type: Integer, required: true, description: 'project_notes id' },
+                      reason:  { type: String, required: false } },
+            returns: { ok: Boolean, note_id: Integer, error: String } do |note_id:, reason: nil|
+ Mnemosyne.axiom_promote note_id, reason: reason
+rescue StandardError => e
+ { error: e.message }
+end
+
+
+instrument :axiomize,
+          description: 'Scan Mnemosyne and promote every note explicitly tagged axiom/invariant ' \
+                       'to AXIOM status. Deterministic and idempotent — only promotes what is ' \
+                       'already marked as settled knowledge. Returns how many were promoted.',
+          returns: { promoted: Integer, error: String } do
+ { promoted: Mnemosyne.axiomize! }
+rescue StandardError => e
+ { error: e.message }
+end
+
+
+instrument :axiom_candidates,
+          description: 'Surface notes that look axiomatic without mutating anything (tagged ' \
+                       'axiom/invariant but not yet promoted, or corroborated by duplicated ' \
+                       'content). Use to review what the oracle senses before promoting.',
+          params: { limit: { type: Integer, required: false, default: 20 } },
+          returns: { candidates: Array, error: String } do |limit: 20|
+ { candidates: Mnemosyne.axiom_candidates(limit: limit) }
+rescue StandardError => e
+ { error: e.message }
+end
+
+
+instrument :skill_emerge,
+          description: 'Emergent-skill rite: cluster existing AXIOMS by shared tags/context and ' \
+                       'crystallize each cluster (>= min_cluster axioms) into a SKILL — a reusable ' \
+                       'procedural unit recording its constituent axioms and a recipe (steps). ' \
+                       'Idempotent by name. Optional flash refinement when configured.',
+          params: { min_cluster: { type: Integer, required: false, description: 'minimum axioms per cluster (default 2)' } },
+          returns: { skills: Array, error: String } do |min_cluster: nil|
+ { skills: Mnemosyne.skill_emerge!(min_cluster: min_cluster) }
+rescue StandardError => e
+ { error: e.message }
+end
+
+
+instrument :list_skills,
+          description: 'List emergent skills crystallized in this context (with their steps, ' \
+                       'tools and axiom ids).',
+          params: { limit:  { type: Integer, required: false, default: 100 },
+                    status: { type: String, required: false } },
+          returns: { skills: Array, error: String } do |limit: 100, status: nil|
+ { skills: Mnemosyne.list_skills(limit: limit, status: status) }
+rescue StandardError => e
+ { error: e.message }
+end
+
+
+instrument :skill_export,
+          description: 'Extract a skill as a self-contained, portable payload (its embedded ' \
+                       'axioms travel with it) for loading into another project cosmos via ' \
+                       'skill_import.',
+          params: { skill_id: { type: Integer, required: true } },
+          returns: { skill: Hash, version: Integer, error: String } do |skill_id:|
+ Mnemosyne.skill_export(skill_id)
+rescue StandardError => e
+ { error: e.message }
+end
+
+
+instrument :skill_import,
+          description: 'Load an exported skill payload (from skill_export) into the current ' \
+                       'context. Embedded axioms are re-minted (deduped by content) and promoted; ' \
+                       'the skill registers under its name.',
+          params: { payload: { type: Hash, required: true, description: 'exported skill payload' },
+                    force:   { type: Boolean, required: false, description: 'overwrite an existing skill of the same name' } },
+          returns: { id: Integer, name: String, imported_axioms: Integer, error: String } do |payload:, force: false|
+ Mnemosyne.skill_import(payload, force: force)
+rescue StandardError => e
+ { error: e.message }
+end
+
+
+instrument :skills_audit,
+          description: 'Health-check the skill cascade: dangling axiom references, empty steps, ' \
+                       'duplicate names. Returns { skills:, axioms:, healthy:, problems:[] }.',
+          returns: { skills: Integer, axioms: Integer, healthy: Boolean, problems: Array, error: String } do
+ Mnemosyne.skills_audit
+rescue StandardError => e
+ { error: e.message }
+end
+ 
+ 
  instrument :file_overview,
            description: <<~DESC,
              Fetch file information with symbolic parsing. Returns lightweight metadata:

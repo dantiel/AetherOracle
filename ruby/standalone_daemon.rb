@@ -127,6 +127,7 @@ require_relative 'oracle/oracle'
 require_relative 'oracle/coniunctio'
 require_relative 'oracle/aetherflux'
 require_relative 'oracle/gist_bus'
+require_relative 'oracle/git_forge'
 require_relative 'instrumentarium/instrumenta'
 require_relative 'instrumentarium/prima_materia'
 require_relative 'instrumentarium/horologium_aeternum'
@@ -387,6 +388,7 @@ class StandaloneDaemon
     agenda intent intent_take intent_act intent_done intent_dismiss intent_promote
     memory_sources memory_list
     gist
+    git_forge_commit
   ].freeze
 
   # A long model call (extended thinking / reasoning) or a slow tool can block
@@ -1079,6 +1081,18 @@ class StandaloneDaemon
     # -- Polymorphic context switch --
     when 'activate_context'
       activate_context(args['path'].to_s)
+
+    # -- GitForge (flash-model atomic commit generation + advancement) --
+    when 'git_forge_generate'
+      GitForge.generate(root: args['root'], atomicity: args.fetch('atomicity', 5))
+    when 'git_forge_commit'
+      GitForge.commit(
+        root: args['root'],
+        subject: args.fetch('subject', ''),
+        body: args.fetch('body', ''),
+        files: args.fetch('files', []),
+        known_files: args.fetch('known_files', [])
+      )
 
     # -- ⏸ / ▶ / weave — the user's hand on the running turn --
     when 'pause_turn'

@@ -58,7 +58,7 @@ module AetherVeil
 
       report = diagnose
       print_report(report)
-      return (report[:ready] && report[:db_ok] && instruments_ok?(report[:instruments])) ? 0 : 1 if options[:check]
+      return (report[:ready] && report[:db_ok] && instruments_ok?(report[:instruments]) && skills_ok?(report[:skills])) ? 0 : 1 if options[:check]
 
       repair_db if options[:repair]
 
@@ -122,6 +122,7 @@ module AetherVeil
       endpoint = CONFIG.api_url
       db = db_status
       instruments = instrument_status
+      skills = skills_status
       {
         ruby_ok: Gem::Version.new(RUBY_VERSION) >= MINIMUM_RUBY,
         ruby_version: RUBY_VERSION,
@@ -142,6 +143,7 @@ module AetherVeil
         db_error: db[:error],
         db_ok: db[:ok],
         instruments: instruments,
+        skills: skills,
         ready: Gem::Version.new(RUBY_VERSION) >= MINIMUM_RUBY &&
           !CONFIG.api_key.to_s.strip.empty? && valid_url?(endpoint)
       }
@@ -169,7 +171,16 @@ module AetherVeil
         puts "  Memory schema: v#{report[:db_version] || '?'} (#{state})"
       end
       print_instruments(report[:instruments])
+      print_skills(report[:skills])
       puts '  Provider connection: not tested (no request sent)'
+    end
+
+    def print_skills(probe)
+      return puts('  Skills: not probed') if probe.nil?
+      return puts('  Skills: not created yet (emerge axioms first)') unless probe[:migrated]
+
+      state = probe[:healthy] ? 'OK' : "problems — #{probe[:problems].join('; ')}"
+      puts "  Skills: #{probe[:skills]} skill(s), #{probe[:axioms]} axiom(s) (#{state})"
     end
 
     def print_instruments(inst)
@@ -189,6 +200,55 @@ module AetherVeil
     def instruments_ok?(inst)
       return true if inst.nil? || !inst[:loaded]
       inst[:healthy]
+    end
+
+    # `--check` fails when skills are structurally broken; a not-yet-created
+    # skills table is fine (it simply means nothing has crystallized yet).
+    def skills_ok?(probe)
+      return true if probe.nil? || !probe[:migrated]
+      probe[:healthy]
+    end
+
+    # Read-only probe of the skills cascade: counts + structural health. Never
+    # migrates or mutates, so `--check` stays side-effect free.
+    def skills_status
+      path = memory_db_path
+      probe = { exists: false, migrated: false, skills: 0, axioms: 0, healthy: true, problems: [] }
+      return probe unless File.file?(path)
+
+      require 'sqlite3'
+      require 'json'
+      SQLite3::Database.new(path) do |db|
+        db.results_as_hash = true
+        db.busy_timeout = 5000
+        tables = db.execute("SELECT name FROM sqlite_master WHERE type='table'").map { |r| r['name'] }
+        probe[:exists] = true
+        return probe unless tables.include?('skills')
+
+        probe[:migrated] = true
+        probe[:skills] = db.get_first_value('SELECT COUNT(*) FROM skills').to_i
+        probe[:axioms] = db.get_first_value("SELECT COUNT(*) FROM project_notes WHERE status = 'axiom'").to_i
+        note_ids = db.execute('SELECT id FROM project_notes').map { |r| r['id'] }
+        db.execute('SELECT id, name, steps, axiom_ids FROM skills').each do |s|
+          steps = begin
+            JSON.parse(s['steps'].to_s)
+          rescue JSON::ParserError
+            []
+          end
+          ids = begin
+            JSON.parse(s['axiom_ids'].to_s).map(&:to_i)
+          rescue JSON::ParserError
+            []
+          end
+          probe[:problems] << "skill ##{s['id']} '#{s['name']}' has no steps" if Array(steps).empty?
+          missing = ids - note_ids
+          probe[:problems] << "skill ##{s['id']} '#{s['name']}' references missing axioms #{missing.inspect}" if missing.any?
+        end
+        probe[:healthy] = probe[:problems].empty?
+      end
+      probe
+    rescue StandardError => e
+      { exists: true, migrated: true, skills: 0, axioms: 0, healthy: false, problems: ["#{e.class}: #{e.message}"] }
     end
 
     # Guarded instrumentarium probe: load the full tool set and run the

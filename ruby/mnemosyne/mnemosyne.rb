@@ -32,11 +32,12 @@ require_relative 'import'
 require_relative 'ouroboros'
 require_relative 'flash_aegis'
 require_relative 'atlas'
+require_relative 'skills'
 
 class Mnemosyne
-  # The migration cascade below stamps `meta.db_version` up to 19; keep the
+  # The migration cascade below stamps `meta.db_version` up to 20; keep the
   # constant in agreement so "is the schema current?" checks stay truthful.
-  DB_VERSION = 19
+  DB_VERSION = 20
 
   # Single shared SQLite connection, reentrantly guarded. Concurrent Magnum Opus
   # task runners each drive their own engine thread; the connection is shared, so
@@ -662,6 +663,34 @@ end
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '19')"
       end
 
+      # Version 20 — Emergent skills. A note promoted to AXIOM is marked via
+      # `project_notes.status`; several axioms clustering around shared tags or
+      # a shared context crystallize into a `skills` row (a reusable,
+      # extractable/loadable procedural unit). The skill records its recipe
+      # (steps + tools), its constituent axiom ids, and its source provenance.
+      if 20 > db_version
+        existing_note_columns = db.execute('PRAGMA table_info(project_notes)').map { |col| col['name'] }
+        unless existing_note_columns.include?('status')
+          db.execute "ALTER TABLE project_notes ADD COLUMN status TEXT DEFAULT 'note'"
+        end
+        db.execute <<~SQL
+          CREATE TABLE IF NOT EXISTS skills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            description TEXT,
+            trigger TEXT,
+            steps TEXT,
+            tools TEXT,
+            axiom_ids TEXT,
+            source_project TEXT,
+            status TEXT DEFAULT 'draft',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          );
+        SQL
+        db.execute 'CREATE INDEX IF NOT EXISTS idx_skills_name ON skills (name)'
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '20')"
+      end
       # Self-healing aegis_state. The Aegis orientation always reads/writes the
       # canonical append-only shape below, independent of the stamped
       # db_version. A divergent fork — notably the Swift port, which mints a
@@ -814,6 +843,26 @@ end
 
     # -- Ouroboros promotion ladder (fragment -> note rung) --
     def ouroboros_promote!(threshold: nil) = Ouroboros.promote!(threshold: threshold)
+
+    # -- Skills (emergent rung: axioms -> skills) --
+    def axiom_promote(note_id, reason: nil) = Skills.promote_axiom(note_id, reason: reason)
+    def axiom_demote(note_id) = Skills.demote_axiom(note_id)
+    def axiom?(note_id) = Skills.axiom?(note_id)
+    def axioms(limit: 500, tags: nil) = Skills.axioms(limit: limit, tags: tags)
+    def axiomize! = Skills.axiomize!
+    def axiom_candidates(limit: 20) = Skills.axiom_candidates(limit: limit)
+    def skill_cluster_axioms(min_cluster: nil) = Skills.cluster_axioms(min_cluster: min_cluster || Skills::DEFAULT_MIN_CLUSTER)
+    def skill_emerge!(min_cluster: nil, refine: true) = Skills.emerge!(min_cluster: min_cluster || Skills::DEFAULT_MIN_CLUSTER, refine: refine)
+    def skill_mint(name:, axiom_ids:, description: nil, trigger: nil, steps: nil, tools: nil, source_project: nil, status: 'draft') = Skills.mint_skill(name: name, axiom_ids: axiom_ids, description: description, trigger: trigger, steps: steps, tools: tools, source_project: source_project, status: status)
+    def list_skills(limit: 100, status: nil) = Skills.list_skills(limit: limit, status: status)
+    def skill_load(id) = Skills.load_skill(id)
+    def skill_update(id, **fields) = Skills.update_skill(id, **fields)
+    def skill_remove(id) = Skills.remove_skill(id)
+    def skill_export(id) = Skills.export_skill(id)
+    def skills_export(ids: nil) = Skills.export_skills(ids: ids)
+    def skill_import(payload, force: false) = Skills.import_skill(payload, force: force)
+    def skills_import(payloads) = Skills.import_skills(payloads)
+    def skills_audit = Skills.audit
 
     # -- Flash rites (single runtime gate) --
     # A flash turn is only worth spending when a DISTINCT fast model exists
