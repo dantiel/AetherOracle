@@ -387,7 +387,7 @@ class StandaloneDaemon
     task_detail tokenize
     agenda intent intent_take intent_act intent_done intent_dismiss intent_promote
     memory_sources memory_list
-    gist
+    gist session
     git_forge_commit
   ].freeze
 
@@ -1001,6 +1001,10 @@ class StandaloneDaemon
     when 'gist'
       handle_gist(args)
 
+    # -- Hydra sessions (the native editor's heads in this context) --
+    when 'session'
+      handle_session(args)
+
     # -- AethernautManifest (Pythia's agenda) --
     when 'agenda'
       Mnemosyne::AethernautManifest.agenda(status: args['status'], limit: args['limit'])
@@ -1483,7 +1487,70 @@ class StandaloneDaemon
     { session_id: session[:session_id], label: session[:label], role: session[:role],
       project: session[:project], pid: session[:pid], port: session[:port],
       aegis_summary: session[:aegis_summary], started_at: session[:started_at],
-      last_seen: session[:last_seen] }
+      last_seen: session[:last_seen], status: session[:status],
+      effective_status: session[:effective_status], age_seconds: session[:age_seconds],
+      resumable: session[:resumable] }
+  end
+
+  # The native editor's session heads. Each Pythia window registers its own row
+  # in the project's Hydra registry (role 'editor'), so windows, CLI chambers and
+  # daemons appear as siblings in one roster and any window can bind to any head.
+  #
+  #   register   args: session_id, label, role?   → mint/refresh a head
+  #   list       (default)                        → every head in this context
+  #   heartbeat  args: session_id                 → refresh one head
+  #   close      args: session_id                 → mark one head closed
+  def handle_session(args)
+    case args['action'].to_s
+    when 'register'
+      sid = args['session_id'].to_s
+      return { error: 'session register: no session_id' } if sid.empty?
+
+      rows = Mnemosyne.all_sessions(project: $project_root)
+      existing = rows.find { |s| s[:session_id].to_s == sid }
+      if existing && !args['relabel']
+        # The head already has an identity (a sibling window's thread, a CLI
+        # chamber, the daemon itself) — binding to it refreshes its heartbeat,
+        # never relabels it. Only a genuinely new head is minted here.
+        Mnemosyne.heartbeat_session(session_id: sid)
+      else
+        label = args['label'].to_s
+        label = "Pythia·#{sid.split('-').last}" if label.strip.empty?
+        Mnemosyne.register_session(
+          session_id: sid,
+          label: label,
+          role: args.fetch('role', 'editor'),
+          project: $project_root,
+          port: @http_port,
+          pid: Process.pid
+        )
+      end
+      row = Mnemosyne.all_sessions(project: $project_root).find { |s| s[:session_id].to_s == sid }
+      { ok: true, session: row ? session_view(row) : nil }
+    when 'heartbeat'
+      sid = args['session_id'].to_s
+      return { error: 'session heartbeat: no session_id' } if sid.empty?
+
+      Mnemosyne.heartbeat_session(session_id: sid)
+      { ok: true, session_id: sid }
+    when 'close'
+      sid = args['session_id'].to_s
+      return { error: 'session close: no session_id' } if sid.empty?
+
+      Mnemosyne.close_session(session_id: sid)
+      { ok: true, session_id: sid }
+    when 'kick'
+      sid = args['session_id'].to_s
+      return { error: 'session kick: no session_id' } if sid.empty?
+
+      Mnemosyne.kick_session(session_id: sid)
+      { ok: true, session_id: sid }
+    else
+      me = Mnemosyne.current_session_id.to_s
+      Mnemosyne.all_sessions(project: $project_root).map do |s|
+        session_view(s).merge(self: s[:session_id].to_s == me)
+      end
+    end
   end
 
   # Classify a queued request into a Gist Bus flow label + companion key, so

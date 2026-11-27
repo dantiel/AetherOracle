@@ -578,32 +578,32 @@ class Mnemosyne
         db.execute 'CREATE INDEX IF NOT EXISTS idx_corpus_edges_source ON corpus_edges (source_id)'
         db.execute 'CREATE INDEX IF NOT EXISTS idx_corpus_edges_kind ON corpus_edges (kind)'
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '14')"
+      end
 
-# Version 15 — AethernautManifest: Pythia's agenda. The intention queue
-# where companion suggestions land and act polymorphically (suggestion /
-# directive / recovery / ritual / conjuration / insight). One manifest,
-# many shapes. Fresh DBs run this after the v10-14 cascade steps; existing
-# v14 DBs cross into it additively.
-if 15 > db_version
-  db.execute <<~SQL
-    CREATE TABLE IF NOT EXISTS aethernaut_manifest (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      kind TEXT DEFAULT 'suggestion',
-      aspect TEXT DEFAULT 'aegis',
-      glyph TEXT,
-      title TEXT,
-      body TEXT,
-      action TEXT,
-      payload TEXT DEFAULT '{}',
-      status TEXT DEFAULT 'pending',
-      priority INTEGER DEFAULT 0,
-      source TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-  SQL
-  db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '15')"
-end
+      # Version 15 — AethernautManifest: Pythia's agenda. The intention queue
+      # where companion suggestions land and act polymorphically (suggestion /
+      # directive / recovery / ritual / conjuration / insight). One manifest,
+      # many shapes. Fresh DBs run this after the v10-14 cascade steps; existing
+      # v14 DBs cross into it additively.
+      if 15 > db_version
+        db.execute <<~SQL
+          CREATE TABLE IF NOT EXISTS aethernaut_manifest (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT DEFAULT 'suggestion',
+            aspect TEXT DEFAULT 'aegis',
+            glyph TEXT,
+            title TEXT,
+            body TEXT,
+            action TEXT,
+            payload TEXT DEFAULT '{}',
+            status TEXT DEFAULT 'pending',
+            priority INTEGER DEFAULT 0,
+            source TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          );
+        SQL
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '15')"
       end
       # Version 15 -- Corpus-Sichtungen (Atlas delta memory): per-file
       # fingerprint (mtime + size) recorded at every sounding, so the
@@ -630,24 +630,44 @@ end
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '16')"
       end
 
+      # Self-healing aether_sessions (Hydra head registry). Added as a v17
+      # migration, but DBs stamped 17+ by earlier code never created the table
+      # — recreate it idempotently regardless of the stamped db_version so the
+      # register() INSERT cannot fail with "no such table".
+      db.execute <<~SQL
+        CREATE TABLE IF NOT EXISTS aether_sessions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT UNIQUE NOT NULL,
+          label TEXT,
+          role TEXT DEFAULT 'oracle',
+          project TEXT,
+          port INTEGER,
+          pid INTEGER,
+          aegis_summary TEXT,
+          status TEXT DEFAULT 'active',
+          started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          last_seen DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+      SQL
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_aether_sessions_status ON aether_sessions (status)'
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_aether_sessions_project ON aether_sessions (project)'
+
+      # Self-healing corpus_sightings (Atlas delta memory). The table was added
+      # to the v15 step, but a DB created by a build that stamped 15+ without it
+      # never runs that step again — sync! then dies with "no such table:
+      # corpus_sightings". Same failure class as aether_sessions above, same
+      # cure: create it unconditionally, whatever the stamped version says.
+      db.execute <<~SQL
+        CREATE TABLE IF NOT EXISTS corpus_sightings (
+          path TEXT PRIMARY KEY,
+          fingerprint TEXT,
+          indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+      SQL
+      sighting_cols = db.execute('PRAGMA table_info(corpus_sightings)').map { |r| r['name'] }
+      db.execute 'ALTER TABLE corpus_sightings ADD COLUMN git_hash TEXT' unless sighting_cols.include?('git_hash')
+
       if 17 > db_version
-        db.execute <<~SQL
-          CREATE TABLE IF NOT EXISTS aether_sessions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT UNIQUE NOT NULL,
-            label TEXT,
-            role TEXT DEFAULT 'oracle',
-            project TEXT,
-            port INTEGER,
-            pid INTEGER,
-            aegis_summary TEXT,
-            status TEXT DEFAULT 'active',
-            started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            last_seen DATETIME DEFAULT CURRENT_TIMESTAMP
-          );
-        SQL
-        db.execute 'CREATE INDEX IF NOT EXISTS idx_aether_sessions_status ON aether_sessions (status)'
-        db.execute 'CREATE INDEX IF NOT EXISTS idx_aether_sessions_project ON aether_sessions (project)'
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '17')"
       end
 
@@ -657,9 +677,10 @@ end
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '18')"
       end
 
+      session_cols = db.execute('PRAGMA table_info(aether_sessions)').map { |r| r['name'] }
+      db.execute 'ALTER TABLE aether_sessions ADD COLUMN state_json TEXT' unless session_cols.include?('state_json')
+
       if 19 > db_version
-        session_cols = db.execute('PRAGMA table_info(aether_sessions)').map { |r| r['name'] }
-        db.execute 'ALTER TABLE aether_sessions ADD COLUMN state_json TEXT' unless session_cols.include?('state_json')
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '19')"
       end
 
