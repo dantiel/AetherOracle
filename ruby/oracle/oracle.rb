@@ -449,6 +449,12 @@ class Oracle
         sync_live_turn(prompt: Thread.current[:live_turn_prompt],
                        phase: tcalls.any? ? 'running' : 'answering', answer: content)
 
+        # Record the assistant's text as a timeline event. When tool calls follow
+        # this is an *intermediate* message (the final answer is emitted once the
+        # loop settles) — without this a restored/live timeline showed only tool
+        # cards and the last answer, dropping every message in between.
+        emit_session_event('assistant_message', answer: content) if content.present? && tcalls.any?
+
         # In reasoning mode, we should NOT process tool calls - reasoning models only provide reasoning
         unless reasoning
           tool_call_result = process_tool_calls tcalls, messages, tool_results, content, exec, arts, stream

@@ -421,7 +421,7 @@ class StandaloneDaemon
   # wait behind a running computation: the UI's confirm has to answer at once.
   CONTROL_COMMANDS = %w[
     ping activate_context interrupt pause_turn resume_turn weave_turn
-    aegis history sessions get_note remove_note usage
+    aegis history sessions session_delete get_note remove_note usage
     list_tasks create_task remove_task recall user_response
     seal_create seal_list seal_status seal_delegate
     task_detail tokenize
@@ -1042,6 +1042,9 @@ class StandaloneDaemon
         summary: aegis[:summary] || '',
         tags: aegis[:tags] || []
       }.to_json]
+    when ['GET', '/aether/sessions'], ['POST', '/aether/sessions']
+      [200, { context: AetherLink.own_name, path: $project_root,
+              sessions: live_sessions_payload }.to_json]
     else
       [404, { error: 'Not found' }.to_json]
     end
@@ -1257,7 +1260,15 @@ class StandaloneDaemon
       live_state(args)
     when 'session_events'
       session_events(args)
-
+    when 'session_inspect'
+      session_inspect(args)
+    when 'session_delete'
+      session_delete(args)
+    when 'aether_contexts'
+      aether_contexts
+    when 'aether_live_sessions'
+      aether_live_sessions
+ 
     # -- Aegis --
     when 'aegis'
       handle_aegis(args)
@@ -1384,12 +1395,19 @@ class StandaloneDaemon
     # the app's selector diverged from the CLI. `resumable` now flags the subset
     # that can actually be resumed; the preview falls back to the chronicle so a
     # head still shows what it was last doing even without a state snapshot.
+    # LEFT JOIN the live-turn silhouette so a head with an uncompleted turn (one
+    # that started a prompt but never reached a clean finish — a crashed mid-turn
+    # head, or a turn still in flight) is flagged `unfinished` and carries its
+    # driving prompt for a "Continue" action. `live` stays the heartbeat signal
+    # (an actively breathing head), which is orthogonal to a pending turn.
     rows = Mnemosyne.db.execute(<<~SQL, [$project_root.to_s]).map { |r| r.transform_keys(&:to_sym) }
-      SELECT session_id, label, aegis_summary, status, started_at, last_seen, state_json,
-             CAST((julianday('now') - julianday(last_seen)) * 86400 AS INTEGER) AS age_seconds
-        FROM aether_sessions
-       WHERE project = ?
-       ORDER BY last_seen DESC
+      SELECT s.session_id, s.label, s.aegis_summary, s.status, s.started_at, s.last_seen, s.state_json,
+             CAST((julianday('now') - julianday(s.last_seen)) * 86400 AS INTEGER) AS age_seconds,
+             lt.session_id AS live_session, lt.phase AS live_phase, lt.prompt AS live_prompt
+        FROM aether_sessions s
+        LEFT JOIN live_turns lt ON lt.session_id = s.session_id
+       WHERE s.project = ?
+       ORDER BY s.last_seen DESC
     SQL
 
     rows.map do |s|
@@ -1404,10 +1422,68 @@ class StandaloneDaemon
         aegis_summary: s[:aegis_summary],
         status: s[:status],
         live: s[:status] == 'active' && s[:age_seconds].to_i <= Mnemosyne::Hydra::STALE_AFTER,
+        unfinished: !s[:live_session].to_s.empty?,
+        live_phase: s[:live_phase],
+        live_prompt: s[:live_prompt].to_s,
         started_at: s[:started_at],
         last_seen: s[:last_seen]
       }
     end
+  end
+
+  # Live sessions of THIS context (actively breathing or crashed mid-turn), in
+  # the same row shape as `list_sessions` — the cross-context explorer and the
+  # LAN æther's /aether/sessions endpoint both consume this subset.
+  def live_sessions_payload
+    list_sessions.select { |s| s[:live] || s[:unfinished] }
+  end
+
+  # Enumerate every ÆtherLink context (discovered peers + annotated siblings +
+  # our own context) so the native editor can surface the whole resonant
+  # network — not just the current project.
+  def aether_contexts
+    own      = AetherLink.own_name
+    own_port = AetherLink.own_port
+    contexts = AetherLink.discover!.map do |name, c|
+      {
+        name:        name,
+        port:        c[:port],
+        path:        c[:path],
+        description: c[:description],
+        tags:        c[:tags] || [],
+        annotated:   !!c[:annotated],
+        stale:       !!c[:stale],
+        busy:        !!c[:busy],
+        online:      !c[:stale],
+        own:         c[:port] == own_port || name == own
+      }
+    end
+    # `discover!` skips our own port, so re-add ourselves explicitly.
+    unless contexts.any? { |c| c[:own] }
+      contexts.unshift(name: own, port: own_port, path: $project_root,
+                       description: nil, tags: [], annotated: false, stale: false,
+                       busy: busy?, online: true, own: true)
+    end
+    { own: own, contexts: contexts }
+  end
+
+  # Live sessions across the whole æther: our own context's live heads plus every
+  # reachable peer's — each tagged with its context name + path. Non-live history
+  # is deliberately excluded (the explorer scopes history to the current window's
+  # context); only *running* work is shared across the network.
+  def aether_live_sessions
+    own = AetherLink.own_name
+    contexts = [{ name: own, path: $project_root, own: true,
+                  sessions: live_sessions_payload }]
+
+    AetherLink.discover!.each do |name, ctx|
+      next if ctx[:port] == AetherLink.own_port
+      resp = AetherLink.query(name, '/aether/sessions', {})
+      next unless resp.is_a?(Hash) && resp[:sessions].is_a?(Array)
+      contexts << { name: name, path: ctx[:path], own: false, sessions: resp[:sessions] }
+    end
+
+    { own: own, contexts: contexts }
   end
 
   # Extract a first-user-prompt preview + turn count from a session's durable
@@ -1496,6 +1572,144 @@ class StandaloneDaemon
     { session_id: sid, revision: 0, events: [] }
   end
 
+  # Rich digest of ONE session for the native session explorer: the registry row
+  # plus an event-timeline reconstruction (last prompt, the tool calls that
+  # followed it, a compact per-turn history overview and statistics) — enough to
+  # choose and inspect a head without materializing its whole conversation.
+  def session_inspect(args)
+    sid = args['session_id'].to_s
+    return { error: 'session_inspect: session_id required' } if sid.empty?
+
+    reg = Mnemosyne.db.execute(<<~SQL, [sid]).first
+      SELECT session_id, label, role, project, port, pid, aegis_summary, status,
+             started_at, last_seen, state_json,
+             CAST((julianday('now') - julianday(last_seen)) * 86400 AS INTEGER) AS age_seconds
+        FROM aether_sessions
+       WHERE session_id = ?
+       LIMIT 1
+    SQL
+    return { error: "no such session: #{sid}" } unless reg
+    reg = reg.transform_keys(&:to_sym)
+
+    clip = ->(text, n) { t = text.to_s.strip; t.length > n ? t[0, n] + '…' : t }
+
+    rows = Mnemosyne.db.execute(<<~SQL, [sid])
+      SELECT revision, kind, payload, created_at
+        FROM session_events
+       WHERE session_id = ?
+       ORDER BY revision ASC
+    SQL
+    events = rows.map do |r|
+      { revision: r['revision'], kind: r['kind'],
+        payload: Mnemosyne.safe_parse_json(r['payload'], {}), created_at: r['created_at'] }
+    end
+
+    # Reconstruct turns from the timeline: a `user_message` opens a turn; the
+    # `tool_call`/`assistant_message` events that follow accumulate into it.
+    turns = []
+    cur = nil
+    events.each do |e|
+      p = e[:payload].is_a?(Hash) ? e[:payload] : {}
+      case e[:kind]
+      when 'user_message'
+        cur = { prompt: clip.call(p['message'] || p['prompt'], 400), tool_calls: [], answer: '' }
+        turns << cur
+      when 'tool_call'
+        cur ||= { prompt: '', tool_calls: [], answer: '' }
+        turns << cur if turns.empty? || !turns.last.equal?(cur)
+        cur[:tool_calls] << {
+          name: p['name'].to_s,
+          args: p['args'],
+          execution_time: p['execution_time'],
+          result: clip.call(p['result'], 300)
+        }
+      when 'assistant_message'
+        cur ||= { prompt: '', tool_calls: [], answer: '' }
+        turns << cur if turns.empty? || !turns.last.equal?(cur)
+        cur[:answer] = clip.call(p['answer'] || p['message'], 600)
+      end
+    end
+
+    # No event timeline (a legacy head that predates session_events) — fall back
+    # to the crash-resume snapshot so the explorer still previews the prompt.
+    if turns.empty?
+      first_prompt, = summarize_session_state(reg[:state_json])
+      turns = [{ prompt: clip.call(first_prompt, 400), tool_calls: [], answer: '' }] unless first_prompt.empty?
+    end
+
+    stats = {
+      total_events: events.size,
+      revisions: events.empty? ? 0 : events.last[:revision].to_i,
+      tool_calls: events.count { |e| e[:kind] == 'tool_call' },
+      user_messages: events.count { |e| e[:kind] == 'user_message' },
+      assistant_messages: events.count { |e| e[:kind] == 'assistant_message' },
+      turns: turns.size,
+      tool_time_total: events.sum { |e| (e[:payload].is_a?(Hash) ? (e[:payload]['execution_time'] || 0) : 0).to_f }
+    }
+
+    live = Mnemosyne.db.execute(<<~SQL, [sid]).first
+      SELECT prompt, phase, tool_calls_json, answer, updated_at
+        FROM live_turns
+       WHERE session_id = ?
+       ORDER BY updated_at DESC
+       LIMIT 1
+    SQL
+    live_digest = live ? {
+      prompt: live['prompt'].to_s,
+      phase: live['phase'].to_s,
+      tool_calls: Mnemosyne.safe_parse_json(live['tool_calls_json'], []),
+      answer: live['answer'].to_s,
+      updated_at: live['updated_at']
+    } : nil
+
+    {
+      session_id: reg[:session_id],
+      label: reg[:label],
+      role: reg[:role],
+      project: reg[:project],
+      pid: reg[:pid],
+      port: reg[:port],
+      status: reg[:status],
+      age_seconds: reg[:age_seconds].to_i,
+      started_at: reg[:started_at],
+      last_seen: reg[:last_seen],
+      aegis_summary: reg[:aegis_summary],
+      resumable: !reg[:state_json].to_s.strip.empty?,
+      first_prompt: turns.first&.dig(:prompt).to_s,
+      last_prompt: turns.last&.dig(:prompt).to_s,
+      statistics: stats,
+      turns: turns,
+      live: live_digest
+    }
+  rescue StandardError => e
+    { error: "session_inspect failed: #{e.class}: #{e.message}" }
+  end
+
+  # Permanently delete one head and every trace of its conversation: the registry
+  # row, the live-turn silhouette, the append-only event timeline, and any
+  # chronicle rows it owns. Refuses to delete the daemon's *own* bound session so
+  # a live head can't be removed out from under itself.
+  def session_delete(args)
+    sid = args['session_id'].to_s
+    return { error: 'session_delete: session_id required' } if sid.empty?
+
+    current = Mnemosyne.current_session_id.to_s
+    if !current.empty? && current == sid
+      return { error: 'session_delete: refuse to delete the live session' }
+    end
+
+    removed = {}
+    Mnemosyne.db.transaction do
+      Mnemosyne.db.execute('DELETE FROM session_events WHERE session_id = ?', [sid]); removed[:events]  = Mnemosyne.db.changes
+      Mnemosyne.db.execute('DELETE FROM live_turns     WHERE session_id = ?', [sid]); removed[:live]    = Mnemosyne.db.changes
+      Mnemosyne.db.execute('DELETE FROM entries        WHERE session_id = ?', [sid]); removed[:entries] = Mnemosyne.db.changes
+      Mnemosyne.db.execute('DELETE FROM aether_sessions WHERE session_id = ?', [sid]); removed[:session] = Mnemosyne.db.changes
+    end
+    { session_id: sid, deleted: true, removed: removed }
+  rescue StandardError => e
+    { error: "session_delete failed: #{e.class}: #{e.message}" }
+  end
+ 
   # `history` with a state_json fallback: legacy sessions never attributed their
   # chronicle rows (entries.session_id is NULL), so the session-scoped query is
   # empty. Fall back to the durable crash-resume transcript (state_json) and
