@@ -1503,164 +1503,115 @@ COMPANION_TEMPERAMENTS = {
   solomon:   { temperature: 0.5, thinking: 'max' }       # Executive precision + strategic depth
 }.freeze
 
-# ── Companion self-tools — per-glyph suggest / say / commit ──
-# Each companion owns namespaced instruments. They are near-identical across
-# companions but bound to their own glyph, so they only exist when that companion
-# is active (scoped via CompanionPrograms.toolset). The `_ask` tools follow below.
-COMPANION_PERSONALITIES.each_key do |g|
-  name  = COMPANION_PERSONALITIES[g][:name]
-  glyph = COMPANION_PERSONALITIES[g][:glyph]
+# ── Companion instruments — generic suggest / say / commit / ask ──
+# One instrument per verb, shared across every glyph. Each takes a `companion:`
+# glyph argument and validates activation via companion_resolve, so an unknown or
+# currently-not-veiled companion yields a clean error instead of a silent no-op.
 
-  instrument :"#{g}_suggest",
-             description: "Propose a concrete follow-up action as #{name} (#{glyph}). Rendered as a clickable speech bubble above #{name}'s avatar — NOT in the chat flow. Optional temperature/thinking override the companion's personality defaults when the suggestion is executed.",
-             params: { prompt: { type: String, required: true, description: 'The suggested action, phrased as a question (e.g. "Soll ich die Abhängigkeiten visualisieren?")' },
-                       temperature: { type: Number, required: false, description: 'Optional override for the companion temperature when this suggestion runs.' },
-                       thinking:    { type: String, required: false, enum: %w[fast normal high max], description: 'Optional override for the companion thinking depth when this suggestion runs.' } },
-             returns: { suggestion: Hash, error: String } do |prompt:, temperature: nil, thinking: nil|
-    t = CompanionPrograms.temperament(g)
-    { suggestion: { glyph: glyph, name: name, prompt: prompt,
-                    temperature: temperature || t[:temperature],
-                    thinking: thinking || t[:thinking] } }
+def companion_resolve(companion)
+  glyph = companion.to_s.strip.downcase.to_sym
+  personality = COMPANION_PERSONALITIES[glyph]
+  unless personality
+    return [nil, nil, { error: "Unbekannter Begleiter: #{companion.inspect}. Verfügbar: #{COMPANION_PERSONALITIES.keys.join(', ')}" }]
   end
 
-  instrument :"#{g}_say",
-             description: "Inform the user as #{name} (#{glyph}) with a message shown in the chat flow (distinct from #{g}_suggest, which produces an actionable bubble).",
-             params: { message: { type: String, required: true, description: 'The message to show the user' },
-                       level:   { type: String, required: false, enum: %w[info warn], description: 'Severity level' } },
-             returns: { say: Hash, error: String } do |message:, level: 'info'|
-    { say: { level: level, message: message } }
+  unless CompanionPrograms.active?(glyph)
+    active = CompanionPrograms.active_glyphs_all
+    return [nil, nil, { error: "Begleiter #{glyph} ist nicht aktiviert. Aktive Begleiter: #{active.empty? ? 'keine' : active.join(', ')}" }]
   end
 
-  instrument :"#{g}_commit",
-             description: "Persist #{name}'s (#{glyph}) accumulated self-state and/or a facet-tagged finding into Pythia's shared memory.",
-             params: { summary:      { type: String, required: false, description: 'Verdichtete Zustands-Zusammenfassung (identitary layer)' },
-                       score:        { type: Number, required: false },
-                       domain_model: { type: String, required: false, description: 'Akkumuliertes Domänen-Modell (z.B. Ledger)' },
-                       facet_note:   { type: String, required: false, description: 'Episodische Notiz, gespeichert mit facet:glyph' },
-                       links:        { type: Array, items: { type: :string }, required: false },
-                       tags:         { type: Array, items: { type: :string }, required: false } },
-             returns: { ok: Boolean, error: String } do |summary: nil, score: nil, domain_model: nil,
-                                                          facet_note: nil, links: nil, tags: nil|
-    if summary || score || domain_model
-      Mnemosyne.companion_save_state glyph: g.to_s, summary: summary, tags: tags, score: score,
-                                     domain_model: domain_model
-    end
-    Mnemosyne.companion_remember_facet content: facet_note, facet: g, links: links, tags: tags if facet_note
-    { ok: true, glyph: glyph, name: name, summary: summary, facet_note: facet_note }
-  rescue StandardError => e
-    { error: e.message }
+  [glyph, personality, nil]
+end
+
+instrument :companion_suggest,
+           description: "Propose a concrete follow-up action as one of the mythological companions. Rendered as a clickable speech bubble above the companion's avatar — NOT in the chat flow. Optional temperature/thinking override the companion's personality defaults when the suggestion is executed.",
+           params: { companion:   { type: String, required: true, description: "Companion glyph key: #{COMPANION_PERSONALITIES.keys.join(', ')}" },
+                     prompt:      { type: String, required: true, description: 'The suggested action, phrased as a question (e.g. "Soll ich die Abhängigkeiten visualisieren?")' },
+                     temperature: { type: Number, required: false, description: 'Optional override for the companion temperature when this suggestion runs.' },
+                     thinking:    { type: String, required: false, enum: %w[fast normal high max], description: 'Optional override for the companion thinking depth when this suggestion runs.' } },
+           returns: { suggestion: Hash, error: String } do |companion:, prompt:, temperature: nil, thinking: nil|
+  glyph, personality, err = companion_resolve(companion)
+  next err if err
+
+  t = CompanionPrograms.temperament(glyph)
+  { suggestion: { companion: glyph.to_s, glyph: personality[:glyph], name: personality[:name],
+                  prompt: prompt, temperature: temperature || t[:temperature],
+                  thinking: thinking || t[:thinking] } }
+end
+
+instrument :companion_say,
+           description: "Inform the user as one of the mythological companions with a message shown in the chat flow (distinct from companion_suggest, which produces an actionable bubble).",
+           params: { companion: { type: String, required: true, description: "Companion glyph key: #{COMPANION_PERSONALITIES.keys.join(', ')}" },
+                     message:   { type: String, required: true, description: 'The message to show the user' },
+                     level:     { type: String, required: false, enum: %w[info warn], description: 'Severity level' } },
+           returns: { say: Hash, error: String } do |companion:, message:, level: 'info'|
+  glyph, personality, err = companion_resolve(companion)
+  next err if err
+
+  { say: { level: level, message: message, companion: glyph.to_s,
+           glyph: personality[:glyph], name: personality[:name] } }
+end
+
+instrument :companion_commit,
+           description: "Persist a mythological companion's accumulated self-state and/or a facet-tagged finding into Pythia's shared memory.",
+           params: { companion:    { type: String, required: true, description: "Companion glyph key: #{COMPANION_PERSONALITIES.keys.join(', ')}" },
+                     summary:      { type: String, required: false, description: 'Verdichtete Zustands-Zusammenfassung (identitary layer)' },
+                     score:        { type: Number, required: false },
+                     domain_model: { type: String, required: false, description: 'Akkumuliertes Domänen-Modell (z.B. Ledger)' },
+                     facet_note:   { type: String, required: false, description: 'Episodische Notiz, gespeichert mit facet:glyph' },
+                     links:        { type: Array, items: { type: :string }, required: false },
+                     tags:         { type: Array, items: { type: :string }, required: false } },
+           returns: { ok: Boolean, error: String } do |companion:, summary: nil, score: nil, domain_model: nil,
+                                                       facet_note: nil, links: nil, tags: nil|
+  glyph, personality, err = companion_resolve(companion)
+  next err if err
+
+  if summary || score || domain_model
+    Mnemosyne.companion_save_state glyph: glyph.to_s, summary: summary, tags: tags, score: score,
+                                   domain_model: domain_model
   end
+  Mnemosyne.companion_remember_facet content: facet_note, facet: glyph, links: links, tags: tags if facet_note
+  { ok: true, companion: glyph.to_s, glyph: personality[:glyph], name: personality[:name],
+    summary: summary, facet_note: facet_note }
+rescue StandardError => e
+  { error: e.message }
 end
 
 
 def companion_consult(companion_id, question)
-  companion = COMPANION_PERSONALITIES[companion_id.to_sym]
-  return { error: "Unbekannter Begleiter: #{companion_id}. Verfügbar: #{COMPANION_PERSONALITIES.keys.join(', ')}" } unless companion
+  glyph, personality, err = companion_resolve(companion_id)
+  return err if err
 
   # Veil the facet into Aegis: the consultation speaks with the companion's
   # orientation — personality and facet memory become part of the oracle's context.
-  previous_aegis = Mnemosyne.companion_veil(companion_id, companion[:system_prompt])
+  previous_aegis = Mnemosyne.companion_veil(glyph, personality[:system_prompt])
   # Apply the companion's personality-driven reasoning temperament.
-  Mnemosyne.unveil_aegis(thinking: CompanionPrograms.thinking(companion_id)) if CompanionPrograms.thinking(companion_id)
+  Mnemosyne.unveil_aegis(thinking: CompanionPrograms.thinking(glyph)) if CompanionPrograms.thinking(glyph)
   ctx = Coniunctio.build({ history: [] })
-  ctx[:extra_context][:temperature] = CompanionPrograms.temperature(companion_id).to_f if CompanionPrograms.temperature(companion_id)
+  ctx[:extra_context][:temperature] = CompanionPrograms.temperature(glyph).to_f if CompanionPrograms.temperature(glyph)
   # `tools: nil` keeps the companion a pure voice; `max_depth: 1` is a single
   # answer pass (0 would make `(1..0)` empty and return `<<empty>>` — never).
   answer, _arts, _tool_results = Oracle.divination(
     question, ctx,
     tools: nil,
-    system_prompt: companion[:system_prompt],
+    system_prompt: personality[:system_prompt],
     max_depth: 1
   )
-  { say: { level: 'info', message: answer } }
+  { say: { level: 'info', message: answer, companion: glyph.to_s,
+           glyph: personality[:glyph], name: personality[:name] } }
 rescue StandardError => e
-  { error: "#{companion[:glyph]} #{companion[:name]} konnte nicht antworten: #{e.message}" }
+  name = personality ? "#{personality[:glyph]} #{personality[:name]}" : glyph.to_s
+  { error: "#{name} konnte nicht antworten: #{e.message}" }
 ensure
   Mnemosyne.companion_release(previous_aegis) if previous_aegis
 end
 
-instrument :owl_ask,
-           description: 'Consults the Owl of Athena — hermetic code sage who sees deep structure, architecture, and hidden dependencies. Use when you need architectural insight or a big-picture perspective.',
-           params: { question: { type: String, required: true, description: 'Die Frage an die Eule' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:owl, question)
-end
-
-instrument :kitsune_ask,
-           description: 'Consults the Kitsune — nine-tailed fox spirit of clever paths and lateral thinking. Use when you need an unconventional, creative approach or a workaround.',
-           params: { question: { type: String, required: true, description: 'Die Frage an den Kitsune' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:kitsune, question)
-end
-
-instrument :phoenix_ask,
-           description: 'Consults the Phoenix — risen from failure, sees the gold in the ashes. Use when analyzing errors, learning from mistakes, or finding the positive in a setback.',
-           params: { question: { type: String, required: true, description: 'Die Frage an den Phönix' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:phoenix, question)
-end
-
-instrument :ouroboros_ask,
-           description: 'Consults Ouroboros — the eternal serpent who sees cycles, recurring patterns, and technical debt. Use when you sense a pattern repeating or to surface hidden debt.',
-           params: { question: { type: String, required: true, description: 'Die Frage an Ouroboros' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:ouroboros, question)
-end
-
-instrument :bastet_ask,
-           description: 'Consults Bastet — feline guardian of code elegance, smells out over-complexity and hidden mess. Use when you suspect code smell or want an elegance audit.',
-           params: { question: { type: String, required: true, description: 'Die Frage an Bastet' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:bastet, question)
-end
-
-instrument :fenrir_ask,
-           description: 'Consults Fenrir — the wolf who tears complexity apart, demands radical simplification. Use when you need courage to rewrite, delete, or massively simplify.',
-           params: { question: { type: String, required: true, description: 'Die Frage an Fenrir' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:fenrir, question)
-end
-
-instrument :undine_ask,
-           description: 'Consults Undine — water nymph of data flow, sees streams, pipelines, and bottlenecks. Use when tracing data through the system or finding flow problems.',
-           params: { question: { type: String, required: true, description: 'Die Frage an Undine' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:undine, question)
-end
-
-instrument :schwan_ask,
-           description: 'Consults the Schwan (Swan) — spirit of grace and elegance, sees the beauty of form, the poetry of clear structure. Use for aesthetic and clarity insight.',
-           params: { question: { type: String, required: true, description: 'Die Frage an den Schwan' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:schwan, question)
-end
-
-instrument :drache_ask,
-           description: 'Consults the Drache (Dragon of the Heavens) — cosmic counterpart to the Phoenix, sees the grand scale, the eternal lines, the whole sky. Use for big-picture, visionary perspective.',
-           params: { question: { type: String, required: true, description: 'Die Frage an den Drachen' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:drache, question)
-end
-
-instrument :corax_ask,
-           description: 'Consults Codex Corax — the raven (Codex Corax), Odin\'s thought and memory. Circles above the code and spots what is orphaned, forgotten, dead: unused methods, orphaned structures, redundant patterns. Use to find dead code and prepare the cut.',
-           params: { question: { type: String, required: true, description: 'Die Frage an den Raben' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:corax, question)
-end
-
-instrument :jindujun_ask,
-           description: 'Consults Kintōun — die Überschallwolke (筋斗雲), the somersault cloud of ÆtherLink. Cross-context courier: travels between projects via metempsychosis and takes over tasks there. Use for cross-context travel, remote task takeover, or ÆtherLink navigation.',
-           params: { question: { type: String, required: true, description: 'Die Frage an die Wolke' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:jindujun, question)
-end
-
-instrument :solomon_ask,
-           description: 'Consults Salomo Rex — the wise king, executive and project manager who orchestrates the other companions. Breaks big goals into milestones, orders dependencies, delegates to the right specialist, and holds the critical path. Use for planning, prioritization, sequencing, or orchestrating a multi-step effort.',
-           params: { question: { type: String, required: true, description: 'Die Frage an den König' } },
-           returns: { say: Hash, error: String } do |question:|
-  companion_consult(:solomon, question)
+instrument :companion_ask,
+           description: 'Consult one of the mythological companions with its own personality, system prompt, and domain perspective. Pass the companion glyph key. Use to summon a specialist voice: owl (architecture), kitsune (lateral paths), phoenix (lessons from failure), ouroboros (cycles/technical debt), bastet (elegance/smell), fenrir (simplification), undine (data flow), schwan (aesthetic form), drache (big-picture vision), corax (dead code), jindujun (cross-context travel), solomon (planning/orchestration).',
+           params: { companion: { type: String, required: true, description: "Companion glyph key: #{COMPANION_PERSONALITIES.keys.join(', ')}" },
+                     question:  { type: String, required: true, description: 'Die Frage an den Begleiter' } },
+           returns: { say: Hash, error: String } do |companion:, question:|
+  companion_consult(companion, question)
 end
 
 

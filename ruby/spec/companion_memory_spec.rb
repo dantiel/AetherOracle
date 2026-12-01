@@ -12,18 +12,18 @@ require_relative '../instrumentarium/companion_programs'
 RSpec.describe 'Companion memory (facet crystal)' do
   after(:all) { File.delete(TEST_DB) if File.exist?(TEST_DB) }
 
-  describe 'procedural layer (recipe)' do
-    it 'falls back to the seed constant when no DB recipe exists' do
-      r = CompanionPrograms.recipe(:fenrir)
+  describe 'procedural layer (skill)' do
+    it 'falls back to the seed constant when no DB skill exists' do
+      r = CompanionPrograms.skill(:fenrir)
       expect(r[:output_type]).to eq('deletion_plan')
       expect(r[:steps]).to include('Lösch-Kandidaten identifizieren')
       expect(r[:tools]).to include('file_overview')
     end
 
-    it 'persists and reloads an evolving recipe with JSON steps/tools' do
-      Mnemosyne.companion_save_recipe glyph: :fenrir, trigger: 't', steps: %w[a b],
-                                      tools: %w[x], output_type: 'deletion_plan'
-      r = Mnemosyne.companion_recipe(:fenrir)
+    it 'persists and reloads an evolving skill with JSON steps/tools' do
+      Mnemosyne.companion_save_skill glyph: :fenrir, trigger: 't', steps: %w[a b],
+                                     tools: %w[x], output_type: 'deletion_plan'
+      r = Mnemosyne.companion_skill(:fenrir)
       expect(r[:steps]).to eq(%w[a b])
       expect(r[:tools]).to eq(%w[x])
     end
@@ -62,7 +62,7 @@ RSpec.describe 'Companion memory (facet crystal)' do
     it 'commands the final commit step so the companion self-specializes' do
       prompt = CompanionPrograms.build_system_prompt(:fenrir, 'PERSONA')
       expect(prompt).to include('ABSCHLUSS')
-      expect(prompt).to include('fenrir_commit')
+      expect(prompt).to include('companion_commit')
       expect(prompt).to include('VEIL')
     end
   end
@@ -104,20 +104,20 @@ RSpec.describe 'Companion memory (facet crystal)' do
   end
   describe 'suggestion empowerment (tools_for)' do
     ALL_TOOLS = { patch_file: 1, create_file: 1, rename_file: 1, read_file: 1,
-                  run_command: 1, fenrir_suggest: 1, fenrir_say: 1,
-                  fenrir_commit: 1, fenrir_ask: 1, owl_say: 1 }.freeze
+                  run_command: 1, companion_suggest: 1, companion_say: 1,
+                  companion_commit: 1, companion_ask: 1 }.freeze
 
     it 'keeps the scout set for a bare consult turn' do
       tools = CompanionPrograms.tools_for(:fenrir, all_tools: ALL_TOOLS)
-      expect(tools).to include(:fenrir_suggest)
+      expect(tools).to include(:companion_suggest, :companion_say, :companion_commit)
+      expect(tools).not_to include(:companion_ask)
       expect(tools).not_to include(:patch_file, :create_file, :run_command)
     end
 
     it 'empowers the companion with the full core chain when a suggestion executes' do
       tools = CompanionPrograms.tools_for(:fenrir, all_tools: ALL_TOOLS, suggestion_execution: true)
       expect(tools).to include(:patch_file, :create_file, :rename_file, :run_command)
-      expect(tools).to include(:fenrir_suggest, :fenrir_ask)
-      expect(tools).not_to include(:owl_say)
+      expect(tools).to include(:companion_suggest, :companion_say, :companion_commit, :companion_ask)
     end
   end
 
@@ -158,9 +158,7 @@ RSpec.describe 'Companion memory (facet crystal)' do
   end
   describe %q{reach axis (advanced communication)} do
     ALL_COMM = { patch_file: 1, create_file: 1, rename_file: 1, read_file: 1, run_command: 1,
-                 fenrir_suggest: 1, fenrir_say: 1, fenrir_commit: 1, fenrir_ask: 1,
-                 owl_say: 1, corax_say: 1, corax_suggest: 1, corax_commit: 1,
-                 drache_say: 1, drache_suggest: 1, drache_commit: 1,
+                 companion_suggest: 1, companion_say: 1, companion_commit: 1, companion_ask: 1,
                  metempsychosis: 1, create_task: 1, execute_task: 1, update_task: 1,
                  evaluate_task: 1, list_tasks: 1, remove_task: 1 }.freeze
 

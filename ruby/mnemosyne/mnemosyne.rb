@@ -35,9 +35,9 @@ require_relative 'red_thread'
 require_relative 'atlas'
 
 class Mnemosyne
-  # The migration cascade below stamps `meta.db_version` up to 20; keep the
+  # The migration cascade below stamps `meta.db_version` up to 22; keep the
   # constant in agreement so "is the schema current?" checks stay truthful.
-  DB_VERSION = 21
+  DB_VERSION = 22
 
   # Single shared SQLite connection, reentrantly guarded. Concurrent Magnum Opus
   # task runners each drive their own engine thread; the connection is shared, so
@@ -53,6 +53,14 @@ class Mnemosyne
   BUSY_TIMEOUT_MS = 5000
   BUSY_RETRIES    = 12
   BUSY_BACKOFF    = 0.05
+
+  # Hard wall-clock backstop for memory I/O. The busy_timeout + retry ladder
+  # bounds *lock contention* (SQLITE_BUSY), but a stuck sibling can still pin the
+  # connection for the whole ladder — and WAL recovery on a multi-GB journal, a
+  # lost Monitor, or a wedged backoff sleep would stall indefinitely. This Timeout
+  # caps a single statement/transaction so an inscription can never hang a context.
+  MEMORY_IO_TIMEOUT = 30.0            # one guarded statement
+  MEMORY_TRANSACTION_TIMEOUT = 300.0  # one transaction (sound!/rebuild are bulk)
   STOP_WORDS = Set.new %w[
     the a an and of in to with on for is are am be was were it this that
     at by from as if or but so not into out about then
@@ -242,6 +250,18 @@ class Mnemosyne
       end
     end
 
+    # Wall-clock backstop for the shared connection's I/O. busy_timeout bounds
+    # lock contention at the native layer and the retry ladder bounds it at the
+    # Ruby layer, but neither can see a lost Monitor, a stuck backoff sleep, or
+    # WAL recovery re-reading a multi-GB journal. Timeout.timeout caps the whole
+    # path: Ruby-level waits (monitor, sleeps) are interrupted immediately, and a
+    # native sqlite3_step still returns inside busy_timeout so the deferred raise
+    # lands at the next safe point — never mid-statement, so the connection is
+    # never left half-written.
+    def with_memory_io_timeout(budget = MEMORY_IO_TIMEOUT, &blk)
+      Timeout.timeout(budget, &blk)
+    end
+
     # Wrap the shared connection's statement methods in DB_LOCK so concurrent
     # task threads never interleave SQLite I/O on the single connection. Uses a
     # Monitor (reentrant) -- a `transaction` block nests `execute` calls and must
@@ -254,7 +274,9 @@ class Mnemosyne
         unguarded = :"__mnemosyne_unguarded_#{meth}"
         db.singleton_class.send(:alias_method, unguarded, meth)
         db.singleton_class.send(:define_method, meth) do |*args, &blk|
-          lock.synchronize { Mnemosyne.with_busy_retry { send(unguarded, *args, &blk) } }
+          Mnemosyne.with_memory_io_timeout do
+            lock.synchronize { Mnemosyne.with_busy_retry { send(unguarded, *args, &blk) } }
+          end
         end
       end
 
@@ -268,7 +290,9 @@ class Mnemosyne
       if db.respond_to?(:transaction)
         db.singleton_class.send(:alias_method, unguarded_tx, :transaction)
         db.singleton_class.send(:define_method, :transaction) do |mode = :immediate, &blk|
-          lock.synchronize { Mnemosyne.with_busy_retry { send(unguarded_tx, mode, &blk) } }
+          Mnemosyne.with_memory_io_timeout(MEMORY_TRANSACTION_TIMEOUT) do
+            lock.synchronize { Mnemosyne.with_busy_retry { send(unguarded_tx, mode, &blk) } }
+          end
         end
       end
       db
@@ -297,34 +321,54 @@ class Mnemosyne
       true
     end
 
-    # Force a WAL checkpoint, default PASSIVE. PASSIVE never blocks on a sibling
-    # reader — an orphaned/stale session that still holds a WAL read-mark must
-    # not stall a memory write for the whole busy_timeout (let alone the
-    # busy-retry backoff ladder). TRUNCATE/FULL/RESTART all wait for readers and
-    # are reserved for explicit maintenance where blocking is acceptable; the
-    # end-of-turn path below therefore asks for PASSIVE explicitly.
+    # Force a WAL checkpoint. PASSIVE copies frames but never resets the -wal
+    # file, so it cannot bound WAL growth on its own — the -wal keeps growing for
+    # every commit even after a "complete" PASSIVE checkpoint (observed: a 289 MB
+    # journal). TRUNCATE is the mode that actually resets the -wal to zero once
+    # frames are copied; with a pinned sibling reader it copies what it can and
+    # returns busy=1 after busy_timeout — bounded, never a hang — so it is safe
+    # for periodic maintenance.
     def checkpoint!(mode = :passive)
       db = @db
       return nil unless db
-      db.execute("PRAGMA wal_checkpoint(#{mode})")
+      if mode == :truncate
+        # TRUNCATE is the only mode that resets the -wal file, but it blocks up
+        # to busy_timeout when a sibling connection pins a read-mark — the exact
+        # end-of-turn freeze that orphaned `ae` sessions caused (a pinned
+        # read-mark stalled every turn for the full busy_timeout). Run it on a
+        # short-lived private connection with a tiny busy_timeout: a pinned
+        # read-mark costs ~250 ms (never a stalled turn), and it never contends
+        # on the shared DB_LOCK monitor.
+        ck = SQLite3::Database.new(db_path)
+        begin
+          ck.busy_timeout = 250
+          ck.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        ensure
+          ck.close
+        end
+      else
+        db.execute("PRAGMA wal_checkpoint(#{mode})")
+      end
     rescue StandardError
       nil
     end
 
     # Throttle for end-of-turn WAL checkpoints (seconds). With
-    # wal_autocheckpoint=0 the WAL only shrinks when someone asks — corpus.sound!
-    # and reset_connection! do it, but a long-lived daemon that only ever chats
-    # would grow the WAL without bound and slowly re-introduce the very commit
-    # stalls we disabled. This runs a non-blocking PASSIVE checkpoint at most
-    # every CHECKPOINT_EVERY seconds; PASSIVE never waits on a sibling reader, so
-    # a pinned read-mark can't turn it into a hang.
+    # wal_autocheckpoint=0 the WAL only shrinks when someone asks. A PASSIVE
+    # checkpoint copies frames but leaves the -wal file at full size, so a
+    # long-lived daemon that only ever chats grows the -wal without bound and
+    # re-introduces the very commit stalls we disabled. This runs a TRUNCATE
+    # checkpoint at most every CHECKPOINT_EVERY seconds: in the healthy case (no
+    # pinned reader) it is instantaneous and resets the -wal; when a stale
+    # sibling holds a read-mark it copies what it can and returns busy after
+    # busy_timeout — bounded, never a hang.
     CHECKPOINT_EVERY = 30.0
 
     def checkpoint_if_due!
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       return if now - Thread.current[:mnemosyne_last_checkpoint].to_f < CHECKPOINT_EVERY
       Thread.current[:mnemosyne_last_checkpoint] = now
-      checkpoint!(:passive)
+      checkpoint!(:truncate)
     end
 
     def migrate(db)
@@ -697,6 +741,38 @@ end
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '21')"
       end
 
+if 22 > db_version
+  # Durable live-turn + session-event substrate: the native editor reads a
+  # *sibling* head's in-flight turn from these two tables. live_turns holds
+  # one silhouette row per session (prompt / phase / tool-calls / answer);
+  # session_events is the append-only timeline the editor replays by cursor.
+  db.execute <<~SQL
+    CREATE TABLE IF NOT EXISTS live_turns (
+      session_id TEXT PRIMARY KEY,
+      prompt TEXT,
+      phase TEXT DEFAULT 'running',
+      tool_calls_json TEXT DEFAULT '[]',
+      logs_json TEXT DEFAULT '[]',
+      answer TEXT,
+      revision INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  SQL
+  db.execute <<~SQL
+    CREATE TABLE IF NOT EXISTS session_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      payload TEXT NOT NULL DEFAULT '{}',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  SQL
+  db.execute 'CREATE INDEX IF NOT EXISTS idx_session_events ON session_events (session_id, revision)'
+  db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '22')"
+end
+
       # Self-healing aethernaut_manifest. Its canonical creation block sits
       # nested inside `if 14 > db_version` (a historical de-indentation that
       # folded the v15 gate into the v14 gate), so DBs already past v14 never
@@ -836,6 +912,10 @@ end
       db.execute 'CREATE INDEX IF NOT EXISTS idx_memory_tokens_token ON memory_tokens (token)'
       db.execute 'CREATE INDEX IF NOT EXISTS idx_memory_tokens_unit ON memory_tokens (unit_type, unit_id)'
       db.execute 'CREATE INDEX IF NOT EXISTS idx_memory_tokens_kind ON memory_tokens (kind)'
+      # Composite (unit_type, token) serves the cosine_map hot path
+      # (WHERE unit_type = ? AND token IN (...)); with only the single-column
+      # token/unit indexes SQLite must merge 3.3M-token scans per recall.
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_memory_tokens_unit_token ON memory_tokens (unit_type, token)'
 
       # Self-healing session_id type normalization. The sqlite3 gem binds an
       # ASCII-8BIT (BINARY-encoded) Ruby String as a BLOB; legacy code built
@@ -918,6 +998,10 @@ end
     def proceed_session(session_id:) = Hydra.proceed(session_id: session_id)
     def stale_sessions(project: nil, exclude: nil) = Hydra.stale_sessions(project: project, exclude: exclude)
     def proceed_stale_sessions(project: nil, exclude: nil) = Hydra.proceed_stale(project: project, exclude: exclude)
+
+    def append_session_event(session_id:, kind:, payload: {}) = Hydra.append_event(session_id: session_id, kind: kind, payload: payload)
+    def upsert_live_turn(session_id:, prompt: nil, phase: 'running', tool_calls: [], logs: [], answer: nil) = Hydra.upsert_live_turn(session_id: session_id, prompt: prompt, phase: phase, tool_calls: tool_calls, logs: logs, answer: answer)
+    def clear_live_turn(session_id:) = Hydra.clear_live_turn(session_id: session_id)
 
     # -- Notes --
     def get_note(note_id) = Notes.get_note(note_id)

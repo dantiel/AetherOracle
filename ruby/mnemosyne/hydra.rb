@@ -319,6 +319,74 @@ class Mnemosyne
         nil
       end
 
+      # ── Durable live-turn + session-event substrate ────────────────────────
+      # The native editor renders a *foreign* head's in-flight turn from these
+      # two tables (read via the daemon's `live_state` / `session_events`
+      # commands). `live_turns` is a one-row-per-session silhouette (prompt /
+      # phase / tool-calls / answer) for the session selector's "operating"
+      # marker; `session_events` is the append-only event timeline the editor
+      # replays by revision cursor. Both are keyed by the same session_id the
+      # Hydra registry uses, so they align with `aether_sessions`.
+
+      # Next revision for a session's event timeline (monotonic, per session).
+      def next_revision(session_id)
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
+        row = Mnemosyne.db.execute(
+          'SELECT COALESCE(MAX(revision), 0) AS r FROM session_events WHERE session_id = ?', [sid]
+        ).first
+        (row ? row['r'] : 0).to_i + 1
+      rescue StandardError
+        1
+      end
+
+      # Append one event to a session's timeline. Returns the revision, or nil
+      # on failure. `payload` is JSON-serialized (deep-stringified).
+      def append_event(session_id:, kind:, payload: {})
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
+        return nil if sid.empty?
+        rev = next_revision(sid)
+        Mnemosyne.db.execute(
+          'INSERT INTO session_events (session_id, revision, kind, payload, created_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)',
+          [sid, rev, kind.to_s, JSON.generate(serialize_state(payload || {}))]
+        )
+        rev
+      rescue StandardError => e
+        warn "[Hydra] append_event failed: #{e.class}: #{e.message}"
+        nil
+      end
+
+      # UPSERT the live-turn silhouette for a session (one row per head).
+      def upsert_live_turn(session_id:, prompt: nil, phase: 'running', tool_calls: [], logs: [], answer: nil)
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
+        return nil if sid.empty?
+        Mnemosyne.db.execute(<<~SQL, [sid, prompt.to_s, phase.to_s, JSON.generate(serialize_state(tool_calls)), JSON.generate(serialize_state(logs)), answer])
+          INSERT INTO live_turns (session_id, prompt, phase, tool_calls_json, logs_json, answer, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+          ON CONFLICT(session_id) DO UPDATE SET
+            prompt = excluded.prompt,
+            phase = excluded.phase,
+            tool_calls_json = excluded.tool_calls_json,
+            logs_json = excluded.logs_json,
+            answer = excluded.answer,
+            updated_at = CURRENT_TIMESTAMP
+        SQL
+        sid
+      rescue StandardError => e
+        warn "[Hydra] upsert_live_turn failed: #{e.class}: #{e.message}"
+        nil
+      end
+
+      # Remove a session's live-turn silhouette (a clean turn leaves nothing in flight).
+      def clear_live_turn(session_id:)
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
+        return nil if sid.empty?
+        Mnemosyne.db.execute('DELETE FROM live_turns WHERE session_id = ?', [sid])
+        sid
+      rescue StandardError => e
+        warn "[Hydra] clear_live_turn failed: #{e.class}: #{e.message}"
+        nil
+      end
+
       # "Proceed" a crashed/closed session: re-adopt its identity in the current
       # process, restore its durable state, and stamp it active again. Returns
       # the resurrected session row (state under :state), ready for the caller

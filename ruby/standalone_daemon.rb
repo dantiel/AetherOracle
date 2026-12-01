@@ -43,6 +43,17 @@ end
 
 $project_root = ENV['AETHER_PROJECT_ROOT'] || derive_project_root(Dir.pwd)
 
+# The per-project ÆtherLimen socket path is `<project_root>/.aether/aether-limen.sock`.
+# For a socket-mode daemon that path — not a possibly-stale AETHER_PROJECT_ROOT and
+# not a legacy in-place `activate_context` — is the authoritative project identity.
+# Deriving the root from the socket guarantees a daemon can never stay bound to one
+# project's socket while breathing another project's memory db (which surfaced as a
+# wrong session list / cross-project answers).
+if (idx = ARGV.index('--listen')) && (sock = ARGV[idx + 1])
+  socket_root = File.dirname(File.dirname(File.expand_path(sock)))
+  $project_root = socket_root if File.directory?(socket_root)
+end
+
 # Point runtime data (memory db, logs, pids) at the active project's `.aether/`
 # directory. Kept in a method so context switches re-resolve the paths without
 # restarting the daemon. `.aethercodex` remains the pure configuration file.
@@ -427,6 +438,22 @@ class StandaloneDaemon
   # its watchdog on any frame, so silence now only ever means a dead process.
   HEARTBEAT_INTERVAL = 30
 
+  # How often the idle daemon probes the shared session_events timeline for
+  # sibling heads' progress and pings connected editors with a `notify` frame.
+  EVENT_WATCHER_INTERVAL = 2
+
+  # ── Self-healing caretaker ──────────────────────────────────────────────
+  # A stalled head (a sibling chamber, editor or task runner silent past
+  # Hydra::STALE_AFTER) still holds an open SQLite WAL read-mark — the exact
+  # zombie lock that freezes memory I/O. The daemon is the æther's caretaker:
+  # every SELF_HEAL_INTERVAL seconds it sweeps the roster, silences each zombie
+  # process with a bounded timeout, waits out the heartbeat grace window so
+  # SQLite releases the pinned read-mark, then re-adopts the head's durable
+  # state so nothing is lost.
+  SELF_HEAL_INTERVAL = 15   # seconds between caretaker sweeps
+  KILL_TIMEOUT       = 10   # seconds to wait for a killed head to actually die
+  HEARTBEAT_GRACE    = 2    # seconds to let a dead head's WAL read-mark release
+
   def initialize
     @stream = PipeStream.new
     HorologiumAeternum.set_websocket(@stream)
@@ -449,6 +476,16 @@ class StandaloneDaemon
     @shell_epoch = 0
     # The LAN æther: the HTTP port the iOS companion reaches.
     @http_port = nil
+    # Live-event fan-out: the sockets of every connected editor, so the idle
+    # event watcher can broadcast `notify` frames without a per-connection sink.
+    @client_sinks = []
+    @sink_mutex = Mutex.new
+    @event_watcher = nil
+    # Self-healing caretaker state: the sweep thread plus the set of sibling
+    # heads this daemon has already adopted (keyed by session_id, so a
+    # re-adopted head is never mistaken for a zombie and re-killed).
+    @self_healer = nil
+    @adopted_sessions = {}
   end
 
   def emit(obj)
@@ -465,6 +502,18 @@ class StandaloneDaemon
     # kill the daemon's main thread or starve the worker. Log to stderr — the
     # Swift bridge drains it into daemonLog — so the death is never silent.
     warn "[AETHER-DAEMON] emit failed: #{e.class}: #{e.message}"
+  end
+
+  # Write one frame to a *specific* sink (used by the event watcher, which has
+  # no thread-local sink of its own). Best-effort — a dropped client must never
+  # kill the watcher thread.
+  def emit_to(sink, obj)
+    FRAME_MUTEX.synchronize do
+      sink.write(deep_scrub(obj).to_json + "\n")
+      sink.flush
+    end
+  rescue StandardError => e
+    warn "[AETHER-DAEMON] emit_to failed: #{e.class}: #{e.message}"
   end
 
   # The companion pantheon for Swift: key/glyph/name/temperature/thinking plus
@@ -636,6 +685,8 @@ class StandaloneDaemon
     start_http_server
     register_session
     start_session_heartbeat
+    start_event_watcher
+    start_self_healer
     if (idx = ARGV.index('--listen'))
       run_socket(ARGV[idx + 1])
     else
@@ -681,6 +732,170 @@ class StandaloneDaemon
     end
   end
 
+  # A persistent watcher thread: probes the shared session_events timeline and
+  # broadcasts a `notify` frame to every connected editor whenever *any* head
+  # (this daemon's own turn, a sibling CLI chamber, a task runner) advances its
+  # revision. A window subscribed to that session then pulls the fresh events and
+  # renders the operating head's live turn — no shared process needed.
+  def start_event_watcher
+    return if @event_watcher&.alive?
+
+    @event_watcher = Thread.new do
+      Thread.current.report_on_exception = false
+      last = {}
+      loop do
+        sleep EVENT_WATCHER_INTERVAL
+        break unless @running
+        begin
+          rows = Mnemosyne.db.execute(
+            'SELECT session_id, MAX(revision) AS rev FROM session_events GROUP BY session_id'
+          )
+          rows.each do |r|
+            sid = r['session_id'].to_s
+            rev = r['rev'].to_i
+            next if last[sid] && last[sid] >= rev
+            last[sid] = rev
+            notify_clients(session_id: sid, revision: rev)
+          end
+        rescue StandardError
+          nil
+        end
+      end
+    end
+  end
+
+  # Fan a notify frame out to every connected editor's socket.
+  def notify_clients(session_id:, revision:, phase: nil)
+    sinks = @sink_mutex.synchronize { @client_sinks.dup }
+    return if sinks.empty?
+    sinks.each do |sink|
+      emit_to(sink, type: 'notify', session_id: session_id, revision: revision, phase: phase)
+    end
+  end
+
+  # ── Self-healing caretaker ──────────────────────────────────────────────
+  # Persistent watchdog thread: every SELF_HEAL_INTERVAL seconds it finds every
+  # stalled head in this project's roster (excluding itself and any head it has
+  # already adopted) and heals them — kill the zombie process (bounded timeout),
+  # wait out the heartbeat grace window, then resume the head's durable state.
+  def start_self_healer
+    return if @self_healer&.alive?
+
+    @self_healer = Thread.new do
+      Thread.current.report_on_exception = false
+      loop do
+        sleep SELF_HEAL_INTERVAL
+        break unless @running
+        begin
+          self_heal_stalled_sessions
+        rescue StandardError => e
+          warn "[AETHER-DAEMON] self-heal sweep failed: #{e.class}: #{e.message}"
+        end
+      end
+    end
+  end
+
+  # One caretaker sweep: heal every stalled sibling head, then keep any already
+  # adopted head's row breathing. Returns the count of heads healed this pass.
+  # The interactive CLI chamber is exempt from the kill-sweep: a live chamber is
+  # the user's own terminal and must never be yanked out from under them. A
+  # *confirmed-dead* chamber is re-adopted (its durable state survives), but is
+  # never killed.
+  def self_heal_stalled_sessions
+    own = Mnemosyne.current_session_id
+    stalled = Mnemosyne.stale_sessions(project: $project_root, exclude: own)
+    healed = 0
+
+    stalled.each do |s|
+      sid = s[:session_id].to_s
+      next if @adopted_sessions.key?(sid)
+
+      pid = s[:pid].to_i
+      if s[:role].to_s == 'chamber'
+        # Interactive CLI session: leave a live one untouched; only a dead
+        # (crashed) chamber falls through to re-adoption below.
+        next if process_alive?(pid)
+      else
+        # Headless worker (oracle/daemon/task): kill the zombie process
+        # (releasing its WAL read-mark) before re-adoption.
+        next unless silence_stalled_head(sid, pid)
+      end
+
+      # Re-adopt the head's identity + durable state so its work survives the
+      # crash. Track it so we never re-kill a head we now own.
+      Mnemosyne.proceed_session(session_id: sid)
+      @adopted_sessions[sid] = Time.now
+      healed += 1
+    end
+
+    # The caretaker is now the adopted heads' heart: refresh their heartbeat so
+    # their rows stay fresh instead of drifting stale again (which would falsely
+    # mark them zombies on a later sweep).
+    @adopted_sessions.each_key do |sid|
+      Mnemosyne.heartbeat_session(session_id: sid)
+    end
+
+    healed
+  end
+
+  # Terminate a stalled head's OS process and wait for it to actually die — its
+  # heartbeat stops and SQLite releases the pinned WAL read-mark. Bounded by
+  # KILL_TIMEOUT; escalates to the whole process tree if it lingers, then waits
+  # HEARTBEAT_GRACE for the read-mark to settle. Returns true once the process
+  # is confirmed gone (or there was no live process to begin with).
+  def silence_stalled_head(sid, pid)
+    pid = pid.to_i
+    # No process to kill (a crashed head's row), or a head we already adopted
+    # (its pid is now our own) — killing it would kill the caretaker itself.
+    return true if pid <= 0 || pid == Process.pid
+
+    Mnemosyne::Hydra.terminate_pid(pid)
+
+    deadline = Time.now + KILL_TIMEOUT
+    while Time.now < deadline && process_alive?(pid)
+      sleep 0.5
+    end
+
+    # Still alive after the grace window — escalate to the whole process tree.
+    if process_alive?(pid)
+      if RUBY_PLATFORM =~ /mswin|mingw|cygwin/
+        system('taskkill', '/F', '/T', '/PID', pid.to_s, out: File::NULL, err: File::NULL)
+      else
+        Mnemosyne::Hydra.terminate_pid(pid)
+      end
+      deadline = Time.now + KILL_TIMEOUT
+      while Time.now < deadline && process_alive?(pid)
+        sleep 0.5
+      end
+    end
+
+    # Wait out the heartbeat grace so SQLite can release the orphaned read-mark.
+    sleep HEARTBEAT_GRACE
+    !process_alive?(pid)
+  end
+
+  # Is an OS process with this pid currently alive? Windows → tasklist; POSIX →
+  # a zero-signal probe. Returns false for non-positive pids and already-dead
+  # processes.
+  def process_alive?(pid)
+    pid = pid.to_i
+    return false if pid <= 0
+
+    if RUBY_PLATFORM =~ /mswin|mingw|cygwin/
+      # `tasklist` exits 0 whether or not the filter matches a process — the
+      # "no tasks" notice is indistinguishable from a hit by exit code alone.
+      # Parse the listing instead: the pid only appears as a column when the
+      # process actually exists.
+      out = `tasklist /FI "PID eq #{pid}" /NH 2>NUL`
+      !out.to_s.strip.empty? && out.to_s.include?(pid.to_s)
+    else
+      Process.kill(0, pid)
+      true
+    end
+  rescue Errno::ESRCH, StandardError
+    false
+  end
+
   def run_stdio
     emit(type: 'ready', version: '3.0.0',
          components: %w[mnemosyne aegis oracle companions tasks instrumentarium magnum_opus flow cli],
@@ -713,7 +928,21 @@ class StandaloneDaemon
   # $project_root and Mnemosyne are the one æther the windows breathe together.
   def run_socket(path)
     path = '/tmp/aether-limen.sock' if path.to_s.strip.empty?
-    File.delete(path) if File.exist?(path)
+    # Never steal a live daemon's socket. A second spawn (double-window race or
+    # a re-open after a folder switch) must exit quietly instead of deleting the
+    # socket a live daemon still owns -- that unconditional delete orphaned the
+    # first daemon and let a stale head keep serving a wrong project's session
+    # list (CLI vs editor divergence).
+    if File.exist?(path)
+      begin
+        probe = UNIXSocket.new(path)
+        probe.close
+        warn "[AETHER-LIMEN] daemon already listening on #{path}; exiting (double-spawn guard)."
+        exit 0
+      rescue SystemCallError, IOError
+        File.delete(path) rescue nil  # stale socket -- safe to reclaim
+      end
+    end
     server = UNIXServer.new(path)
     at_exit { File.delete(path) rescue nil }
     warn "[AETHER-LIMEN] listening on #{path}"
@@ -722,6 +951,7 @@ class StandaloneDaemon
       socket = server.accept
       Thread.new(socket) do |sock|
         Thread.current[:aether_sink] = sock
+        @sink_mutex.synchronize { @client_sinks << sock }
         emit(type: 'ready', version: '3.0.0',
              components: %w[mnemosyne aegis oracle companions tasks instrumentarium magnum_opus flow cli],
              companions: companion_roster)
@@ -736,6 +966,7 @@ class StandaloneDaemon
           end
         end
       ensure
+        @sink_mutex.synchronize { @client_sinks.delete(sock) }
         sock.close rescue nil
         Thread.current[:aether_sink] = nil
       end
@@ -1022,6 +1253,10 @@ class StandaloneDaemon
       history_with_state_fallback(args)
     when 'sessions'
       list_sessions
+    when 'live_state'
+      live_state(args)
+    when 'session_events'
+      session_events(args)
 
     # -- Aegis --
     when 'aegis'
@@ -1142,21 +1377,30 @@ class StandaloneDaemon
   # transcript because legacy chronicle rows predate session_id attribution;
   # the registry is the authoritative session list for this project's db.
   def list_sessions
-    rows = Mnemosyne.db.execute(<<~SQL).map { |r| r.transform_keys(&:to_sym) }
+    # One roster, every head: enumerate ALL of this project's sessions (active,
+    # stale AND closed) exactly like the CLI's `all_sessions` — NOT filtered to
+    # state_json != ''. Filtering on state_json hid every head that had not yet
+    # checkpointed a crash-resume snapshot (live agents, daemons mid-flight), so
+    # the app's selector diverged from the CLI. `resumable` now flags the subset
+    # that can actually be resumed; the preview falls back to the chronicle so a
+    # head still shows what it was last doing even without a state snapshot.
+    rows = Mnemosyne.db.execute(<<~SQL, [$project_root.to_s]).map { |r| r.transform_keys(&:to_sym) }
       SELECT session_id, label, aegis_summary, status, started_at, last_seen, state_json,
              CAST((julianday('now') - julianday(last_seen)) * 86400 AS INTEGER) AS age_seconds
         FROM aether_sessions
-       WHERE state_json IS NOT NULL AND state_json != ''
+       WHERE project = ?
        ORDER BY last_seen DESC
     SQL
 
     rows.map do |s|
       first_prompt, turns = summarize_session_state(s[:state_json])
+      first_prompt, turns = summarize_chronicle_session(s[:session_id]) if first_prompt.empty?
       {
         session_id: s[:session_id],
         label: s[:label],
         first_prompt: first_prompt,
         turns: turns,
+        resumable: !s[:state_json].to_s.strip.empty?,
         aegis_summary: s[:aegis_summary],
         status: s[:status],
         live: s[:status] == 'active' && s[:age_seconds].to_i <= Mnemosyne::Hydra::STALE_AFTER,
@@ -1197,6 +1441,61 @@ class StandaloneDaemon
     ['', 0]
   end
 
+  # A session without a durable state snapshot still has its turns in the
+  # chronicle (entries). Surface the latest prompt + turn count so the session
+  # selector can preview a head that predates state_json checkpointing.
+  def summarize_chronicle_session(session_id)
+    row = Mnemosyne.db.execute(<<~SQL, [session_id.to_s]).first
+      SELECT prompt,
+             (SELECT COUNT(*) FROM entries e2 WHERE e2.session_id = e1.session_id) AS turns
+        FROM entries e1
+       WHERE session_id = ?
+       ORDER BY id DESC
+       LIMIT 1
+    SQL
+    return ['', 0] unless row
+    [(row['prompt'] || '').to_s.strip, (row['turns'] || 0).to_i]
+  rescue StandardError
+    ['', 0]
+  end
+
+  # Durable in-flight live state (the `live_turns` table). With a session id:
+  # that head's live turn; without: every live turn in this project. The native
+  # editor pulls this after a `notify` to surface a sibling head's current turn.
+  def live_state(args)
+    sid = args['session_id'].to_s
+    rows = if sid.empty?
+             Mnemosyne.db.execute('SELECT * FROM live_turns ORDER BY updated_at DESC')
+           else
+             Mnemosyne.db.execute('SELECT * FROM live_turns WHERE session_id = ? ORDER BY updated_at DESC', [sid])
+           end
+    rows.map { |r| r.transform_keys(&:to_sym) }
+  rescue StandardError
+    []
+  end
+
+  # Pull the durable session-event timeline after a revision. Returns
+  # { session_id, revision, events: [...] } — every event with a revision greater
+  # than `after_revision`, ascending. The native editor advances its cursor from
+  # the returned revision so a later pull only fetches what it missed.
+  def session_events(args)
+    sid = args['session_id'].to_s
+    after = args.fetch('after_revision', 0).to_i
+    rows = Mnemosyne.db.execute(<<~SQL, [sid, after])
+      SELECT revision, kind, payload, created_at
+        FROM session_events
+       WHERE session_id = ? AND revision > ?
+       ORDER BY revision ASC
+    SQL
+    events = rows.map do |r|
+      { revision: r['revision'], kind: r['kind'], created_at: r['created_at'],
+        payload: Mnemosyne.safe_parse_json(r['payload'], {}) }
+    end
+    { session_id: sid, revision: events.empty? ? after : events.last[:revision], events: events }
+  rescue StandardError => e
+    { session_id: sid, revision: 0, events: [] }
+  end
+
   # `history` with a state_json fallback: legacy sessions never attributed their
   # chronicle rows (entries.session_id is NULL), so the session-scoped query is
   # empty. Fall back to the durable crash-resume transcript (state_json) and
@@ -1208,14 +1507,20 @@ class StandaloneDaemon
     include_tool_calls = args.fetch('include_tool_calls', false)
     sid = args['session_id']
 
-    entries = Mnemosyne.fetch_history(limit: limit, include_tool_calls: include_tool_calls, session_id: sid)
-    return entries unless entries.nil? || entries.empty?
-    return [] if sid.nil? || sid.to_s.empty?
+    # Prefer the durable crash-resume transcript: it holds the *complete*
+    # conversation (every completed turn) plus any turn still in flight, so a
+    # connected editor sees an operating head's current prompt and partial tool
+    # calls — not just its already-inscribed chronicle rows. The chronicle is
+    # the fallback for legacy heads that predate state_json checkpointing.
+    unless sid.nil? || sid.to_s.empty?
+      state = Mnemosyne::Hydra.load_state(session_id: sid)
+      if state.is_a?(Hash)
+        rebuilt = reconstruct_history_from_state(state, include_tool_calls: include_tool_calls)
+        return rebuilt unless rebuilt.nil? || rebuilt.empty?
+      end
+    end
 
-    state = Mnemosyne::Hydra.load_state(session_id: sid)
-    return [] unless state.is_a?(Hash)
-
-    reconstruct_history_from_state(state, include_tool_calls: include_tool_calls)
+    Mnemosyne.fetch_history(limit: limit, include_tool_calls: include_tool_calls, session_id: sid)
   end
 
   # Rebuild chronicle-shaped entries from a crash-resume transcript. Each `user`
@@ -1270,6 +1575,9 @@ class StandaloneDaemon
     # surface it so the editor still shows what was asked (and any tool calls).
     if cur && (!cur[:prompt].to_s.empty? || (include_tool_calls && !cur[:tool_calls].empty?))
       cur[:answer] = state[:answer].to_s if cur[:answer].to_s.empty?
+      # A turn whose assistant text is still empty is the one still in flight;
+      # flag it so the editor renders it as live rather than a truncated reply.
+      cur[:in_flight] = cur[:answer].to_s.empty?
       entries << cur
     end
 

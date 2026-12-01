@@ -215,6 +215,7 @@ class ÆtherChamber
     @pending_turn = nil
     @prefill = nil
     @session_has_content = false
+    @attached = nil
   end
 
   # ------------------------------------------------------------------ run --
@@ -223,6 +224,7 @@ class ÆtherChamber
     force_utf8_console
     TokenLedger.reset_session!
     register_session
+    start_session_heartbeat
     banner
     puts TokenLedger.opening_line
     Readline.completion_proc = ->(s) { slash_commands.grep(/\A#{Regexp.escape(s)}/) } if HAVE_READLINE
@@ -251,7 +253,11 @@ class ÆtherChamber
       elsif input.casecmp?('help')
         show_help
       else
-        conjure(input)
+        if @attached
+          attached_conjure(input)
+        else
+          conjure(input)
+        end
         break if @quit
       end
     end
@@ -261,6 +267,28 @@ class ÆtherChamber
   end
 
   private
+
+  # A slow heartbeat keeps this chamber's registry row fresh while it idles at
+  # the prompt (between turns no Aegis write happens, yet the chamber is very
+  # much alive). Without it, the daemon's self-healing caretaker would mistake
+  # an idle-but-healthy chamber for a stalled zombie and kill it after
+  # Hydra::STALE_AFTER. Lightweight — one UPDATE every HEARTBEAT_EVERY seconds.
+  def start_session_heartbeat
+    return if @session_heartbeat&.alive?
+
+    @session_heartbeat = Thread.new do
+      Thread.current.report_on_exception = false
+      loop do
+        sleep Mnemosyne::Hydra::HEARTBEAT_EVERY
+        break if @quit
+        begin
+          Mnemosyne.heartbeat_session if Mnemosyne.respond_to?(:heartbeat_session)
+        rescue StandardError
+          nil
+        end
+      end
+    end
+  end
 
   # Register this chamber as a session in the shared Aegis ledger, so a sibling
   # session (daemon, another chamber) in the same project sees it. The Aegis
@@ -355,6 +383,7 @@ class ÆtherChamber
   # phantom head — delete it rather than leave another stale row. A session that
   # produced anything is closed (kept resumable).
   def release_session_on_exit
+    detach_daemon if @attached
     return unless defined?(Mnemosyne)
     sid = Mnemosyne.current_session_id
     return if sid.nil? || sid.to_s.empty?
@@ -981,16 +1010,30 @@ class ÆtherChamber
       result = tr[:result]
       next unless result.is_a?(Hash)
 
-      key = name.sub(/_(suggest|say|ask|commit)\z/, '')
+      key = companion_key_for_result(result) || :unknown
       case name
-      when /_suggest\z/
+      when 'companion_suggest'
         emit_companion_suggestion(key, result[:suggestion]) if result[:suggestion].is_a?(Hash)
-      when /_say\z/, /_ask\z/
+      when 'companion_say', 'companion_ask'
         emit_companion_say(key, result[:say]) if result[:say].is_a?(Hash)
-      when /_commit\z/
+      when 'companion_commit'
         emit_companion_commit(key, result)
       end
     end
+  end
+
+  # Derive the glyph key from a companion instrument's result payload. The
+  # payload carries `companion`/`glyph` (top-level or nested under :say /
+  # :suggestion); fall back to the glyph-emoji map.
+  def companion_key_for_result(result)
+    return unless result.is_a?(Hash)
+
+    inner = result[:say].is_a?(Hash) ? result[:say] : (result[:suggestion].is_a?(Hash) ? result[:suggestion] : result)
+    key = inner[:companion] || result[:companion]
+    return key.to_sym if key
+
+    glyph = inner[:glyph] || result[:glyph]
+    companion_key_for_glyph(glyph) if glyph
   end
 
   def emit_companion_say(key, say)
@@ -3424,12 +3467,13 @@ class ÆtherChamber
     ['/mouse',      'Maus-Klicksteuerung an/aus (Aus = native Textauswahl)'],
     ['/session-list',      'Hydra-Sitzungen anzeigen (aktiv/stale/closed)'],
     ['/resume-session <id|pid|#>', 'Sitzung fortsetzen (Zustand + Verlauf laden)'],
+    ['/detach',     'Daemon-Anheftung lösen (lokale Sitzung wieder aktiv)'],
     ['/exit',       'Die Kammer verlassen']
   ].freeze
 
   def slash_commands
     %w[/help /aegis /morph /unmorph /personae /file /clear /history /config /context /tools
-       /tool /markdown /highlight /theme /cost /mouse /session-list /resume-session /session-resume /continue /edit /exit]
+       /tool /markdown /highlight /theme /cost /mouse /session-list /resume-session /session-resume /continue /edit /detach /exit]
   end
 
   # ---------------------------------------------------------------- slash --
@@ -3460,6 +3504,7 @@ class ÆtherChamber
     when '/cost'                    then cost_summary
     when '/session-list', '/sessions'      then session_list_cmd
     when '/resume-session', '/session-resume', '/resume' then resume_session_cmd(arg)
+    when '/detach' then detach_daemon
     when '/exit', '/quit' then @quit = true
     else
       puts "Unbekannter Befehl: #{cmd}"
@@ -3494,6 +3539,7 @@ class ÆtherChamber
       ['/session-list',      'Hydra-Sitzungen anzeigen (aktiv/stale/closed)'],
       ['/resume',            'Sitzungs-Auswahl: unfertige Züge durchsehen + fortsetzen'],
       ['/resume-session <id|pid|#>', 'Sitzung direkt fortsetzen (Zustand + Verlauf laden)'],
+      ['/detach',            'Daemon-Anheftung lösen (lokale Sitzung wieder aktiv)'],
       ['$',                  'π → ÆtherShell: Nushell-artige Daten-Pipelines (exit zurück)'],
       ['/exit, exit',        'Die Kammer verlassen']
     ]
@@ -3700,7 +3746,7 @@ class ÆtherChamber
     ensure_mnemosyne
     return unless defined?(Mnemosyne)
 
-    sessions = Mnemosyne.all_sessions(hide_empty: true)
+    sessions = Mnemosyne.all_sessions
     if sessions.empty?
       puts @palette.dim('  Keine Hydra-Sitzungen.')
       return
@@ -3710,7 +3756,7 @@ class ÆtherChamber
     rows = sessions.map { |s| session_line(s) }
     puts AthanorUI.box('Hydra Sessions', rows, width: width, palette: @palette)
     puts
-    puts @palette.dim("  #{sessions.size} Sitzungen — '/resume-session <id>' setzt eine stale/closed Sitzung fort (Zustand + Tool-Ergebnisse bleiben erhalten).")
+    puts @palette.dim("  #{sessions.size} Sitzungen — '/resume-session <id>' hängt sich an einen aktiven Daemon an; eine stale/closed Sitzung wird fortgesetzt.")
     puts
   end
 
@@ -3731,6 +3777,17 @@ class ÆtherChamber
     end
 
     sid = target[:session_id]
+
+    # A live daemon-owned session (aethercodex-win's backend) is attached, not
+    # stolen: relay prompts to it over its socket so CLI + app share one live
+    # conversation. Only live heads qualify; a stale/closed oracle session falls
+    # through to the resurrect path below.
+    if daemon_owned_session?(target) && target[:effective_status].to_s == 'active'
+      return if attach_daemon_session(target)
+
+      # Socket unreachable — the daemon died with a fresh row. Resurrect instead.
+      puts @palette.dim('  Daemon nicht erreichbar — Sitzung wird stattdessen fortgesetzt.')
+    end
 
     # Unload the current session before adopting another: the chamber process
     # switches identity, so the old row is marked closed and future writes flow
@@ -3763,10 +3820,130 @@ class ÆtherChamber
     puts @palette.success("  Fortgesetzt: #{sid} (#{session[:label]}) — Zustand wiederhergestellt, #{note}.")
   end
 
+  # True when this session row is owned by the standalone daemon (role 'oracle',
+  # the aethercodex-win backend) — the only kind we *attach* to rather than
+  # resurrect. The chamber registers role 'chamber'; the daemon 'oracle'.
+  def daemon_owned_session?(session)
+    session[:role].to_s == 'oracle'
+  end
+
+  # The per-project ÆtherLimen socket for a daemon-owned session. The daemon
+  # derives its project root from the socket path, so `session[:project]` is the
+  # authoritative root; fall back to the chamber's own CONFIG root for legacy
+  # rows that predate project attribution.
+  def daemon_socket_path(session)
+    root = session[:project].to_s
+    root = CONFIG.project_root.to_s if root.empty?
+    DaemonClient.socket_path_for(root)
+  end
+
+  # Attach to a live daemon session: connect its socket and route every
+  # subsequent turn through it (CLI + app share one live conversation). Returns
+  # truthy on success, nil when the daemon is unreachable (caller resurrects).
+  def attach_daemon_session(session)
+    require_daemon_client
+
+    client = DaemonClient.new(socket_path: daemon_socket_path(session),
+                              session_id: session[:session_id].to_s)
+    client.connect!
+  rescue StandardError
+    nil
+  else
+    detach_daemon if @attached
+    @attached = { client: client, session_id: session[:session_id].to_s,
+                  label: session[:label].to_s }
+    puts @palette.success("  Angeheftet an #{session[:label]} (#{session[:session_id]}) — Züge laufen über den Daemon, /detach löst.")
+    true
+  end
+
+  # Release the daemon attachment; the chamber's own local session resumes.
+  def detach_daemon
+    return unless @attached
+
+    @attached[:client].close rescue nil
+    label = @attached[:label]
+    @attached = nil
+    puts @palette.dim("  Gelöst von #{label} — lokale Sitzung wieder aktiv.")
+  end
+
+  # Run one turn against the attached daemon: stream its status frames live,
+  # render the final answer, and fold the turn into the local display history.
+  # The daemon owns the durable transcript (chronicle + crash-resume), so the
+  # chamber must not inscribe it a second time.
+  def attached_conjure(input)
+    client = @attached[:client]
+
+    result = client.ask(input) { |frame| render_daemon_stream_frame(frame) }
+  rescue Interrupt
+    puts
+    puts @palette.warn('  Zug unterbrochen — /detach löst die Anheftung.')
+    return
+  rescue StandardError => e
+    warn "\e[31m!! #{e.class}: #{e.message}\e[0m"
+    return
+  else
+    if result.nil?
+      puts @palette.fail('  Daemon-Verbindung verloren — /detach und /resume-session, um neu anzuhängen.')
+      return
+    end
+
+    if result[:error]
+      warn "\e[31m!! #{result[:error]}\e[0m"
+      return
+    end
+
+    answer = result[:answer]
+    tool_results = result[:tool_results] || []
+    @session_has_content = true
+    emit_answer(answer)
+    @history << { prompt: input, answer: answer, tool_calls: tool_results, created_at: Time.now }
+    Readline::HISTORY.push(input) if HAVE_READLINE
+    emit_companion_interactions(tool_results)
+    collect_focusables(answer, tool_results: tool_results)
+  end
+
+  # Render one daemon stream frame through the chamber's own TerminalStream so
+  # the attached turn shows the same live telemetry (tool/file/token events) as
+  # a local turn. `ask_user` is relayed back to the daemon instead of rendered.
+  def render_daemon_stream_frame(frame)
+    payload = frame['payload'] || {}
+    # The daemon re-frames HorologiumAeternum's `{method: 'status', result: {type,
+    # data}}` websocket payload as `{method: 'status', payload: {type, data}}` —
+    # the *payload* type is the actual status kind, `method` is always 'status'.
+    type = (payload['type'] || frame['method']).to_s
+
+    if type == 'ask_user'
+      handle_daemon_ask_user(frame)
+      return
+    end
+
+    data = payload['data'] || {}
+    data = data.transform_keys(&:to_sym) if data.is_a?(Hash)
+    @stream.send_status(type, data)
+  end
+
+  # A `ask_user` raised inside the daemon's turn pauses it (await_user_response).
+  # Surface the question with the chamber's native picker, then unblock the turn.
+  def handle_daemon_ask_user(frame)
+    payload = frame['payload'] || {}
+    data = payload['data'] || {}
+    uuid = (data['uuid'] || payload['uuid']).to_s
+    message = data['message'].to_s
+    options = data['options'].is_a?(Array) ? data['options'] : nil
+
+    reply = interactive_ask_user(type: data['type'].to_s, message: message, options: options)
+    response = reply.is_a?(Hash) ? (reply[:response] || reply['response']).to_s : reply.to_s
+    @attached[:client].send_user_response(uuid, response)
+  end
+
+  def require_daemon_client
+    require_relative 'daemon_client' unless defined?(DaemonClient)
+  end
+
   # Interactive session chooser: lists every sibling session (except the live
   # head), previews each one's last unfinished turn, and resumes the selection.
   def resume_chooser
-    sessions = Mnemosyne.all_sessions(hide_empty: true)
+    sessions = Mnemosyne.all_sessions
     current = Mnemosyne.current_session_id.to_s
 
     candidates = sessions.reject { |s| s[:session_id].to_s == current }
@@ -3803,8 +3980,9 @@ class ÆtherChamber
     name = s[:label].to_s.strip
     name = s[:session_id].to_s if name.empty?
     summary = s[:aegis_summary].to_s.strip
+    action = daemon_owned_session?(s) && status == 'active' ? '⤴ anheften' : 'fortsetzen'
 
-    head = "[#{status.ljust(6)}] #{name} · #{age_s} ago"
+    head = "[#{status.ljust(6)}] #{name} · #{age_s} ago · #{action}"
     head += " · #{summary[0, 40]}" unless summary.empty?
 
     preview = unfinished_turn_preview(s)

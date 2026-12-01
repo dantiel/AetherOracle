@@ -2,6 +2,7 @@
 
 require_relative '../argonaut/aether_scopes_hierarchical'
 require 'open3'
+require 'find'
 
 class Mnemosyne
   # Corpus -- the project-native graph (Stufe 0 of the ladder). An Argonaut
@@ -35,25 +36,45 @@ class Mnemosyne
       intermediate binaries saved deriveddatacache ddc .vs .idea
       build-vs build-vs2 build-vs3 build-current build-merged build-out build-doc
       .setup __pycache__ .build-tmp thirdparty third_party
+      .github scratch archivedbuilds content
     ].freeze
 
     class << self
+      # A source file larger than this is generated/bundled/minified, not
+      # hand-written code -- reading (and tokenizing) a 50 MB localization
+      # dump or minified bundle stalls the walk and bloats the substrate for
+      # zero recall gain.
+      MAX_FILE_BYTES = 4 * 1024 * 1024
+
       # Repo-relative source paths, normalized to forward slashes, skipping
       # vendor/hidden/build directories.
       def source_files(root = project_root)
         root = File.expand_path(root)
         prefix = root + File::SEPARATOR
         ai_excludes = ai_exclude_patterns
+        # Bare-name excludes (no glob metas) are prune-able: a directory whose
+        # basename matches one is skipped whole, so Find never descends into
+        # Saved/, Content/, node_modules/ etc. `Dir.glob(**/*)` has to walk
+        # every directory of a huge UE asset tree before the extension filter
+        # can reject a file -- that is what made a sound stall for minutes.
+        prune_names = SKIP_DIRS.dup
+        ai_excludes.each do |ex|
+          next if ex.match?(/[*?{}\/\\]/)
+          prune_names << ex.downcase
+        end
         files = []
-        Dir.glob(File.join(root, '**', '*'), File::FNM_DOTMATCH).each do |abs|
-          next if File.directory?(abs)
+        Find.find(root) do |abs|
+          if File.directory?(abs)
+            Find.prune if abs != root && prune_names.include?(File.basename(abs).downcase)
+            next
+          end
 
           rel = abs.delete_prefix(prefix).tr(File::SEPARATOR, '/')
-          next if rel.split('/').any? { |seg| SKIP_DIRS.include?(seg.downcase) }
           next if ai_excludes.any? { |ex| Argonaut.argonaut_match?(ex, rel) }
 
           ext = File.extname(abs).downcase
           next unless SCAN_EXTENSIONS.include?(ext) || BUILD_FILENAMES.include?(File.basename(abs).downcase)
+          next if File.size(abs) > MAX_FILE_BYTES
 
           files << rel
         end
@@ -103,7 +124,7 @@ class Mnemosyne
         end
         files.each { |rel| record_sighting(rel, fingerprint(rel, root)) }
         woven = defined?(Atlas) ? Mnemosyne.atlas_weave!(kind: :sound) : nil
-        Mnemosyne.checkpoint!
+        Mnemosyne.checkpoint!(:truncate)
         { files: files.size, nodes: count_nodes, edges: count_edges, maps: woven }
       end
 
@@ -394,7 +415,11 @@ class Mnemosyne
         return unless defined?(Vectors)
 
         tags = ['corpus', kind.to_s, symbol_type, language.to_s].reject { |t| t.nil? || t.empty? }
-        Vectors.index_unit('corpus_node', id, content, tags: tags, path: path)
+        # Symbols share their file's path; minting a path vector per symbol
+        # (1.2M+ in a symbol-heavy tree) is over half the substrate for no
+        # recall gain -- index the path once per file node only.
+        node_path = kind.to_s == 'file' ? path : nil
+        Vectors.index_unit('corpus_node', id, content, tags: tags, path: node_path)
       end
 
       def insert_edge(source_id, target_id, kind, meta = nil)

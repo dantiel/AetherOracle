@@ -1,5 +1,5 @@
 # frozen_string_literal: true
 
 module AetherOracle
-  VERSION = '1.0.31'
+  VERSION = '1.0.34'
 end

@@ -122,7 +122,7 @@ class Aetherflux
       # Manifest so Aegis holds them as Pythia's agenda (aspect-driven aetheric
       # engineering — one queue, many polymorphic shapes).
       sign_suggestions_into_manifest(companion_suggestions)
-      # Collect `say`/`_ask` info messages into the chat-flow logs.
+      # Collect `companion_say`/`companion_ask` info messages into the chat-flow logs.
       logs = prelude_logs + collect_say_logs(tool_results)
 
       html = Scriptorium.html_with_syntax_highlight answer.to_s
@@ -293,37 +293,34 @@ class Aetherflux
 
     private
 
-    # Collect suggestions emitted via a companion's `_suggest` instrument.
+    # Collect suggestions emitted via the `companion_suggest` instrument.
     def collect_tool_suggestions(tool_results)
       (tool_results || []).filter_map do |tr|
-        next unless tr[:name].to_s.end_with?('_suggest')
+        next unless tr[:name].to_s == 'companion_suggest'
 
         r = tr[:result]
         r[:suggestion] if r.is_a?(Hash) && r[:suggestion].is_a?(Hash)
       end
     end
 
-    # Collect info messages emitted via `_say` (and `_ask` consultation results)
-    # into chat-flow logs. The companion is derived from the namespaced tool name.
+    # Collect info messages emitted via `companion_say` (and `companion_ask`
+    # consultation results) into chat-flow logs. The companion is carried in the
+    # result payload (the tool name is now generic).
     def collect_say_logs(tool_results)
       (tool_results || []).filter_map do |tr|
         name = tr[:name].to_s
-        next unless name.end_with?('_say') || name.end_with?('_ask')
+        next unless name == 'companion_say' || name == 'companion_ask'
 
         r = tr[:result]
         next unless r.is_a?(Hash) && r[:say].is_a?(Hash)
 
-        companion = name.sub(/_(say|ask)$/, '')
         say = r[:say].dup
         # Keep the plain markdown for the Swift chat flow; carry the highlighted
         # HTML alongside for any future rich renderer.
         say[:html] = Scriptorium.html_with_syntax_highlight(say[:message].to_s)
-        glyph = begin
-          COMPANION_PERSONALITIES[companion.to_sym]&.dig(:glyph)
-        rescue StandardError
-          nil
-        end
-        { type: 'say', data: say, companion: companion, glyph: glyph || '✦' }
+        companion = (say[:companion] || 'unknown').to_s
+        glyph = say[:glyph] || COMPANION_PERSONALITIES[companion.to_sym]&.dig(:glyph) || '✦'
+        { type: 'say', data: say, companion: companion, glyph: glyph }
       end
     end
 
