@@ -88,7 +88,10 @@ module GitForge
   def collect_inventory(root)
     {
       branch: git_try(root, 'rev-parse', '--abbrev-ref', 'HEAD').to_s.strip,
-      status: git_try(root, 'status', '--porcelain=v1').to_s,
+      # `-uall` unnests untracked directories: `?? docs/` is not a path a commit
+      # can name, so a collapsed entry would enter the inventory as an
+      # uncommittable ghost and cost the planner a slot.
+      status: git_try(root, 'status', '--porcelain=v1', '-uall').to_s,
       staged_stat: numstat(root, staged: true),
       worktree_stat: numstat(root, staged: false),
       staged_hunks: hunk_headers(root, staged: true),
@@ -110,14 +113,24 @@ module GitForge
   end
 
   def numstat(root, staged:)
-    args = ['diff', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv']
+    args = ['diff', '--numstat', '-z', '--no-color', '--no-ext-diff', '--no-textconv']
     args << '--cached' if staged
-    git_try(root, *args).to_s.each_line.filter_map do |line|
-      added, deleted, path = line.chomp.split("\t", 3)
-      next nil if path.nil?
+    tokens = git_try(root, *args).to_s.split("\0").reject(&:empty?)
+    rows = []
+    until tokens.empty?
+      added, deleted, path = tokens.shift.to_s.split("\t", 3)
+      next if added.nil? || deleted.nil?
 
-      { path: path, added: added, deleted: deleted }
+      # A rename arrives as an empty path field followed by the old and the new
+      # path. The human spelling — `src/{moved.rb => renamed.rb}` — is not a
+      # path any index knows: a planner that echoed it back would be silently
+      # dropped as inventing a path it was never shown.
+      path = tokens.shift(2).last if path.to_s.empty?
+      next if path.to_s.empty?
+
+      rows << { path: path, added: added, deleted: deleted }
     end
+    rows
   end
 
   # `path → ["@@ -12,7 +12,9 @@ def generate", …]` — the shape of every change
@@ -276,7 +289,7 @@ module GitForge
 
     case name
     when 'status'
-      "STATUS\n#{git_try(root, 'status', '--porcelain=v1').to_s[0, 4_000]}"
+      "STATUS\n#{git_try(root, 'status', '--porcelain=v1', '-uall').to_s[0, 4_000]}"
     when 'log'
       limit = op['limit'].to_i
       limit = 12 unless limit.between?(1, 40)
@@ -459,18 +472,41 @@ module GitForge
 
   # ── Advancement ───────────────────────────────────────────────────────────
 
-  # Commit one suggestion atomically: stage exactly the files it names (filtered
-  # to those the index still knows) and commit with its subject + body. Refuses
-  # when no file survives, so unrelated staged work is never swept in.
+  # Commit one suggestion atomically: commit exactly the paths it names and
+  # nothing else. `--only` is what makes that true — `git add` followed by a
+  # bare `git commit` also carries whatever else was already staged, so
+  # advancing a queue would silently absorb the next element's index.
+  #
+  # A rename is committed as one unit: its old path is resolved from `status`
+  # and travels with the new one, otherwise the rename lands as an addition and
+  # leaves its deletion behind. Only genuinely new files need the index first —
+  # a pathspec commit cannot see an untracked path.
   def commit(root:, subject:, body:, files:, known_files: [])
     known = Array(known_files)
     filtered = Array(files).select { |f| known.include?(f) }
     raise 'queue head names no file the index still knows — regenerate the queue' if filtered.empty?
 
-    git(root, 'add', '--', *filtered)
+    paths = with_rename_sources(root, filtered)
+    untracked = git_try(root, 'ls-files', '--others', '--exclude-standard', '-z').to_s.split("\0")
+    fresh = paths.select { |p| untracked.include?(p) }
+    git(root, 'add', '--', *fresh) unless fresh.empty?
+
     message = [subject.to_s, body.to_s].reject(&:empty?).join("\n\n")
-    git(root, 'commit', '-m', message)
+    git(root, 'commit', '--only', '-m', message, '--', *paths)
     { ok: true, committed: true, files: filtered }
+  end
+
+  # `status` names both sides of a rename; a queue names only the new path.
+  def with_rename_sources(root, paths)
+    sources = {}
+    git_try(root, 'status', '--porcelain=v1').to_s.each_line do |line|
+      rest = line.chomp[3..].to_s
+      next unless rest.include?(' -> ')
+
+      old, new = rest.split(' -> ', 2).map { |p| p.delete('"') }
+      sources[new] = old
+    end
+    paths + paths.filter_map { |p| sources[p] }
   end
 
   # ── Parsing ───────────────────────────────────────────────────────────────
