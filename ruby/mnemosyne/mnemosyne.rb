@@ -33,11 +33,12 @@ require_relative 'ouroboros'
 require_relative 'flash_aegis'
 require_relative 'red_thread'
 require_relative 'atlas'
+require_relative 'skills'
 
 class Mnemosyne
-  # The migration cascade below stamps `meta.db_version` up to 22; keep the
+  # The migration cascade below stamps `meta.db_version` up to 23; keep the
   # constant in agreement so "is the schema current?" checks stay truthful.
-  DB_VERSION = 22
+  DB_VERSION = 23
 
   # Single shared SQLite connection, reentrantly guarded. Concurrent Magnum Opus
   # task runners each drive their own engine thread; the connection is shared, so
@@ -642,32 +643,32 @@ class Mnemosyne
         db.execute 'CREATE INDEX IF NOT EXISTS idx_corpus_edges_source ON corpus_edges (source_id)'
         db.execute 'CREATE INDEX IF NOT EXISTS idx_corpus_edges_kind ON corpus_edges (kind)'
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '14')"
+      end
 
-# Version 15 — AethernautManifest: Pythia's agenda. The intention queue
-# where companion suggestions land and act polymorphically (suggestion /
-# directive / recovery / ritual / conjuration / insight). One manifest,
-# many shapes. Fresh DBs run this after the v10-14 cascade steps; existing
-# v14 DBs cross into it additively.
-if 15 > db_version
-  db.execute <<~SQL
-    CREATE TABLE IF NOT EXISTS aethernaut_manifest (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      kind TEXT DEFAULT 'suggestion',
-      aspect TEXT DEFAULT 'aegis',
-      glyph TEXT,
-      title TEXT,
-      body TEXT,
-      action TEXT,
-      payload TEXT DEFAULT '{}',
-      status TEXT DEFAULT 'pending',
-      priority INTEGER DEFAULT 0,
-      source TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-  SQL
-  db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '15')"
-end
+      # Version 15 — AethernautManifest: Pythia's agenda. The intention queue
+      # where companion suggestions land and act polymorphically (suggestion /
+      # directive / recovery / ritual / conjuration / insight). One manifest,
+      # many shapes. Fresh DBs run this after the v10-14 cascade steps; existing
+      # v14 DBs cross into it additively.
+      if 15 > db_version
+        db.execute <<~SQL
+          CREATE TABLE IF NOT EXISTS aethernaut_manifest (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT DEFAULT 'suggestion',
+            aspect TEXT DEFAULT 'aegis',
+            glyph TEXT,
+            title TEXT,
+            body TEXT,
+            action TEXT,
+            payload TEXT DEFAULT '{}',
+            status TEXT DEFAULT 'pending',
+            priority INTEGER DEFAULT 0,
+            source TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          );
+        SQL
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '15')"
       end
       # Version 15 -- Corpus-Sichtungen (Atlas delta memory): per-file
       # fingerprint (mtime + size) recorded at every sounding, so the
@@ -694,24 +695,44 @@ end
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '16')"
       end
 
+      # Self-healing aether_sessions (Hydra head registry). Added as a v17
+      # migration, but DBs stamped 17+ by earlier code never created the table
+      # — recreate it idempotently regardless of the stamped db_version so the
+      # register() INSERT cannot fail with "no such table".
+      db.execute <<~SQL
+        CREATE TABLE IF NOT EXISTS aether_sessions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT UNIQUE NOT NULL,
+          label TEXT,
+          role TEXT DEFAULT 'oracle',
+          project TEXT,
+          port INTEGER,
+          pid INTEGER,
+          aegis_summary TEXT,
+          status TEXT DEFAULT 'active',
+          started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          last_seen DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+      SQL
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_aether_sessions_status ON aether_sessions (status)'
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_aether_sessions_project ON aether_sessions (project)'
+
+      # Self-healing corpus_sightings (Atlas delta memory). The table was added
+      # to the v15 step, but a DB created by a build that stamped 15+ without it
+      # never runs that step again — sync! then dies with "no such table:
+      # corpus_sightings". Same failure class as aether_sessions above, same
+      # cure: create it unconditionally, whatever the stamped version says.
+      db.execute <<~SQL
+        CREATE TABLE IF NOT EXISTS corpus_sightings (
+          path TEXT PRIMARY KEY,
+          fingerprint TEXT,
+          indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+      SQL
+      sighting_cols = db.execute('PRAGMA table_info(corpus_sightings)').map { |r| r['name'] }
+      db.execute 'ALTER TABLE corpus_sightings ADD COLUMN git_hash TEXT' unless sighting_cols.include?('git_hash')
+
       if 17 > db_version
-        db.execute <<~SQL
-          CREATE TABLE IF NOT EXISTS aether_sessions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT UNIQUE NOT NULL,
-            label TEXT,
-            role TEXT DEFAULT 'oracle',
-            project TEXT,
-            port INTEGER,
-            pid INTEGER,
-            aegis_summary TEXT,
-            status TEXT DEFAULT 'active',
-            started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            last_seen DATETIME DEFAULT CURRENT_TIMESTAMP
-          );
-        SQL
-        db.execute 'CREATE INDEX IF NOT EXISTS idx_aether_sessions_status ON aether_sessions (status)'
-        db.execute 'CREATE INDEX IF NOT EXISTS idx_aether_sessions_project ON aether_sessions (project)'
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '17')"
       end
 
@@ -721,9 +742,10 @@ end
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '18')"
       end
 
+      session_cols = db.execute('PRAGMA table_info(aether_sessions)').map { |r| r['name'] }
+      db.execute 'ALTER TABLE aether_sessions ADD COLUMN state_json TEXT' unless session_cols.include?('state_json')
+
       if 19 > db_version
-        session_cols = db.execute('PRAGMA table_info(aether_sessions)').map { |r| r['name'] }
-        db.execute 'ALTER TABLE aether_sessions ADD COLUMN state_json TEXT' unless session_cols.include?('state_json')
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '19')"
       end
 
@@ -741,37 +763,66 @@ end
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '21')"
       end
 
-if 22 > db_version
-  # Durable live-turn + session-event substrate: the native editor reads a
-  # *sibling* head's in-flight turn from these two tables. live_turns holds
-  # one silhouette row per session (prompt / phase / tool-calls / answer);
-  # session_events is the append-only timeline the editor replays by cursor.
-  db.execute <<~SQL
-    CREATE TABLE IF NOT EXISTS live_turns (
-      session_id TEXT PRIMARY KEY,
-      prompt TEXT,
-      phase TEXT DEFAULT 'running',
-      tool_calls_json TEXT DEFAULT '[]',
-      logs_json TEXT DEFAULT '[]',
-      answer TEXT,
-      revision INTEGER DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  SQL
-  db.execute <<~SQL
-    CREATE TABLE IF NOT EXISTS session_events (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL,
-      revision INTEGER NOT NULL,
-      kind TEXT NOT NULL,
-      payload TEXT NOT NULL DEFAULT '{}',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  SQL
-  db.execute 'CREATE INDEX IF NOT EXISTS idx_session_events ON session_events (session_id, revision)'
-  db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '22')"
-end
+      if 22 > db_version
+        # Durable live-turn + session-event substrate: the native editor reads a
+        # *sibling* head's in-flight turn from these two tables. live_turns holds
+        # one silhouette row per session (prompt / phase / tool-calls / answer);
+        # session_events is the append-only timeline the editor replays by cursor.
+        db.execute <<~SQL
+          CREATE TABLE IF NOT EXISTS live_turns (
+            session_id TEXT PRIMARY KEY,
+            prompt TEXT,
+            phase TEXT DEFAULT 'running',
+            tool_calls_json TEXT DEFAULT '[]',
+            logs_json TEXT DEFAULT '[]',
+            answer TEXT,
+            revision INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          )
+        SQL
+        db.execute <<~SQL
+          CREATE TABLE IF NOT EXISTS session_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          )
+        SQL
+        db.execute 'CREATE INDEX IF NOT EXISTS idx_session_events ON session_events (session_id, revision)'
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '22')"
+      end
+
+      # Version 23 — Emergent skills. A note promoted to AXIOM is marked via
+      # `project_notes.status`; several axioms clustering around shared tags or
+      # a shared context crystallize into a `skills` row (a reusable,
+      # extractable/loadable procedural unit). The skill records its recipe
+      # (steps + tools), its constituent axiom ids, and its source provenance.
+      if 23 > db_version
+        existing_note_columns = db.execute('PRAGMA table_info(project_notes)').map { |col| col['name'] }
+        unless existing_note_columns.include?('status')
+          db.execute "ALTER TABLE project_notes ADD COLUMN status TEXT DEFAULT 'note'"
+        end
+        db.execute <<~SQL
+          CREATE TABLE IF NOT EXISTS skills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            description TEXT,
+            trigger TEXT,
+            steps TEXT,
+            tools TEXT,
+            axiom_ids TEXT,
+            source_project TEXT,
+            status TEXT DEFAULT 'draft',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          );
+        SQL
+        db.execute 'CREATE INDEX IF NOT EXISTS idx_skills_name ON skills (name)'
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '23')"
+      end
 
       # Self-healing aethernaut_manifest. Its canonical creation block sits
       # nested inside `if 14 > db_version` (a historical de-indentation that
@@ -1048,6 +1099,26 @@ end
 
     # -- Ouroboros promotion ladder (fragment -> note rung) --
     def ouroboros_promote!(threshold: nil) = Ouroboros.promote!(threshold: threshold)
+
+    # -- Skills (emergent rung: axioms -> skills) --
+    def axiom_promote(note_id, reason: nil) = Skills.promote_axiom(note_id, reason: reason)
+    def axiom_demote(note_id) = Skills.demote_axiom(note_id)
+    def axiom?(note_id) = Skills.axiom?(note_id)
+    def axioms(limit: 500, tags: nil) = Skills.axioms(limit: limit, tags: tags)
+    def axiomize! = Skills.axiomize!
+    def axiom_candidates(limit: 20) = Skills.axiom_candidates(limit: limit)
+    def skill_cluster_axioms(min_cluster: nil) = Skills.cluster_axioms(min_cluster: min_cluster || Skills::DEFAULT_MIN_CLUSTER)
+    def skill_emerge!(min_cluster: nil, refine: true) = Skills.emerge!(min_cluster: min_cluster || Skills::DEFAULT_MIN_CLUSTER, refine: refine)
+    def skill_mint(name:, axiom_ids:, description: nil, trigger: nil, steps: nil, tools: nil, source_project: nil, status: 'draft') = Skills.mint_skill(name: name, axiom_ids: axiom_ids, description: description, trigger: trigger, steps: steps, tools: tools, source_project: source_project, status: status)
+    def list_skills(limit: 100, status: nil) = Skills.list_skills(limit: limit, status: status)
+    def skill_load(id) = Skills.load_skill(id)
+    def skill_update(id, **fields) = Skills.update_skill(id, **fields)
+    def skill_remove(id) = Skills.remove_skill(id)
+    def skill_export(id) = Skills.export_skill(id)
+    def skills_export(ids: nil) = Skills.export_skills(ids: ids)
+    def skill_import(payload, force: false) = Skills.import_skill(payload, force: force)
+    def skills_import(payloads) = Skills.import_skills(payloads)
+    def skills_audit = Skills.audit
 
     # -- Flash rites (single runtime gate) --
     # A flash turn is only worth spending when a DISTINCT fast model exists

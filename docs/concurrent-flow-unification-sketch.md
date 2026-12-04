@@ -157,8 +157,9 @@ und Funktion":
   Hydra-Köpfe, gemerged Wissen. Aegis lebt im Daemon, nicht in einer GUI.
 - **AetherAegis ist nur das Anzeigeprogramm unter macOS** — es zeigt die live Flows an
   (Situationsbewusstsein) und **zieht zusätzlich Systemberechtigungen** ein, die der
-  Ruby-Kern selbst nicht besitzt (z. B. Fenster-/System-Events). Es *hält* keine Flows
-  und stellt keine Awareness her — es *projiziert* nur, was Aegis im Kern bereits weiß.
+  Ruby-Kern selbst nicht besitzt: Accessibility (AX), Screen Recording, Apple Events
+  (Automation), Full Disk Access, Notifications. Es *hält* keine Flows und stellt keine
+  Awareness her — es *projiziert* nur, was Aegis im Kern bereits weiß.
 - Lagebewusstsein (situational awareness) entsteht im Kern (**Aegis**); AetherAegis ist
   dessen Glas, nicht dessen Herz.
 

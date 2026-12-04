@@ -138,6 +138,7 @@ require_relative 'oracle/oracle'
 require_relative 'oracle/coniunctio'
 require_relative 'oracle/aetherflux'
 require_relative 'oracle/gist_bus'
+require_relative 'oracle/git_forge'
 require_relative 'instrumentarium/instrumenta'
 require_relative 'instrumentarium/prima_materia'
 require_relative 'instrumentarium/horologium_aeternum'
@@ -427,7 +428,8 @@ class StandaloneDaemon
     task_detail tokenize
     agenda intent intent_take intent_act intent_done intent_dismiss intent_promote
     memory_sources memory_list
-    gist
+    gist session sessions session_inspect session_delete aether_live_sessions
+    git_forge_commit
   ].freeze
 
   # A long model call (extended thinking / reasoning) or a slow tool can block
@@ -1027,6 +1029,8 @@ class StandaloneDaemon
     case [method, path]
     when ['GET', '/aether/heartbeat']
       [200, heartbeat_payload.to_json]
+    when ['GET', '/aether/sessions'], ['POST', '/aether/sessions']
+      [200, { sessions: live_sessions_payload }.to_json]
     when ['POST', '/aether/invoke']
       http_invoke(body)
     when ['GET', '/aether/voices']
@@ -1281,6 +1285,20 @@ class StandaloneDaemon
     when 'gist'
       handle_gist(args)
 
+    # -- Hydra sessions (the native editor's heads in this context) --
+    when 'session'
+      handle_session(args)
+
+    # -- Session explorer (heads + durable state; cross-context live view) --
+    when 'sessions'
+      session_roster
+    when 'session_inspect'
+      session_inspect(args)
+    when 'session_delete'
+      session_delete(args)
+    when 'aether_live_sessions'
+      aether_live_sessions
+
     # -- AethernautManifest (Pythia's agenda) --
     when 'agenda'
       Mnemosyne::AethernautManifest.agenda(status: args['status'], limit: args['limit'])
@@ -1361,6 +1379,18 @@ class StandaloneDaemon
     # -- Polymorphic context switch --
     when 'activate_context'
       activate_context(args['path'].to_s)
+
+    # -- GitForge (flash-model atomic commit generation + advancement) --
+    when 'git_forge_generate'
+      GitForge.generate(root: args['root'], atomicity: args.fetch('atomicity', 5))
+    when 'git_forge_commit'
+      GitForge.commit(
+        root: args['root'],
+        subject: args.fetch('subject', ''),
+        body: args.fetch('body', ''),
+        files: args.fetch('files', []),
+        known_files: args.fetch('known_files', [])
+      )
 
     # -- ⏸ / ▶ / weave — the user's hand on the running turn --
     when 'pause_turn'
@@ -2190,7 +2220,294 @@ class StandaloneDaemon
     { session_id: session[:session_id], label: session[:label], role: session[:role],
       project: session[:project], pid: session[:pid], port: session[:port],
       aegis_summary: session[:aegis_summary], started_at: session[:started_at],
-      last_seen: session[:last_seen] }
+      last_seen: session[:last_seen], status: session[:status],
+      effective_status: session[:effective_status], age_seconds: session[:age_seconds],
+      resumable: session[:resumable] }
+  end
+
+  # The native editor's session heads. Each Pythia window registers its own row
+  # in the project's Hydra registry (role 'editor'), so windows, CLI chambers and
+  # daemons appear as siblings in one roster and any window can bind to any head.
+  #
+  #   register   args: session_id, label, role?   → mint/refresh a head
+  #   list       (default)                        → every head in this context
+  #   heartbeat  args: session_id                 → refresh one head
+  #   close      args: session_id                 → mark one head closed
+  def handle_session(args)
+    case args['action'].to_s
+    when 'register'
+      sid = args['session_id'].to_s
+      return { error: 'session register: no session_id' } if sid.empty?
+
+      rows = Mnemosyne.all_sessions(project: $project_root)
+      existing = rows.find { |s| s[:session_id].to_s == sid }
+      if existing && !args['relabel']
+        # The head already has an identity (a sibling window's thread, a CLI
+        # chamber, the daemon itself) — binding to it refreshes its heartbeat,
+        # never relabels it. Only a genuinely new head is minted here.
+        Mnemosyne.heartbeat_session(session_id: sid)
+      else
+        label = args['label'].to_s
+        label = "Pythia·#{sid.split('-').last}" if label.strip.empty?
+        Mnemosyne.register_session(
+          session_id: sid,
+          label: label,
+          role: args.fetch('role', 'editor'),
+          project: $project_root,
+          port: @http_port,
+          pid: Process.pid
+        )
+      end
+      row = Mnemosyne.all_sessions(project: $project_root).find { |s| s[:session_id].to_s == sid }
+      { ok: true, session: row ? session_view(row) : nil }
+    when 'heartbeat'
+      sid = args['session_id'].to_s
+      return { error: 'session heartbeat: no session_id' } if sid.empty?
+
+      Mnemosyne.heartbeat_session(session_id: sid)
+      { ok: true, session_id: sid }
+    when 'close'
+      sid = args['session_id'].to_s
+      return { error: 'session close: no session_id' } if sid.empty?
+
+      Mnemosyne.close_session(session_id: sid)
+      { ok: true, session_id: sid }
+    when 'kick'
+      sid = args['session_id'].to_s
+      return { error: 'session kick: no session_id' } if sid.empty?
+
+      Mnemosyne.kick_session(session_id: sid)
+      { ok: true, session_id: sid }
+    else
+      me = Mnemosyne.current_session_id.to_s
+      Mnemosyne.all_sessions(project: $project_root).map do |s|
+        session_view(s).merge(self: s[:session_id].to_s == me)
+      end
+    end
+  end
+
+  # ── Session explorer: the Hydra roster joined with each head's durable state ──
+  # A head's label/status/age live in `aether_sessions`; what it was last doing
+  # lives in its `state_json` snapshot (the Oracle's resume_state messages). The
+  # explorer needs both in one read, and the daemon is the only place that sees
+  # the whole society of heads at once.
+
+  AGE_SQL = "CAST((julianday('now') - julianday(last_seen)) * 86400 AS INTEGER)"
+
+  # Every head in this context — active, stale AND closed — with a preview and a
+  # turn count derived from its checkpoint. Resumable is the subset that can
+  # actually be re-adopted (a row with a non-empty state snapshot).
+  def session_roster
+    rows = Mnemosyne.db.execute(<<~SQL, [$project_root.to_s])
+      SELECT session_id, label, role, project, port, pid, aegis_summary, status,
+             started_at, last_seen, state_json, #{AGE_SQL} AS age_seconds
+        FROM aether_sessions
+       WHERE project = ?
+       ORDER BY last_seen DESC
+    SQL
+    rows.map { |row| session_explorer_view(row) }
+  rescue StandardError => e
+    warn "[Sessions] roster failed: #{e.class}: #{e.message}"
+    []
+  end
+
+  # One registry row as the explorer's wire shape. `effective_status` folds in
+  # the heartbeat window: a row still stamped active but silent past
+  # STALE_AFTER is surfaced as stale, exactly as the CLI's `sessions` reports it.
+  def session_explorer_view(row)
+    row = row.transform_keys(&:to_sym)
+    age = row[:age_seconds].to_i
+    status = row[:status].to_s
+    stale = status == 'active' && age > Mnemosyne::Hydra::STALE_AFTER
+    prompt, turns = session_state_digest(row[:state_json])
+    {
+      session_id: row[:session_id].to_s,
+      label: row[:label].to_s,
+      role: row[:role].to_s,
+      project: row[:project].to_s,
+      port: row[:port],
+      pid: row[:pid],
+      status: status,
+      effective_status: stale ? 'stale' : status,
+      age_seconds: age,
+      started_at: row[:started_at],
+      last_seen: row[:last_seen],
+      aegis_summary: row[:aegis_summary].to_s,
+      first_prompt: prompt,
+      turns: turns,
+      resumable: !row[:state_json].to_s.strip.empty?,
+      live: !stale && status == 'active',
+      self: row[:session_id].to_s == Mnemosyne.current_session_id.to_s
+    }
+  end
+
+  # First user prompt + turn count from a checkpoint's OpenAI-style messages.
+  # Returns ['', 0] for an empty or unparseable snapshot (a head that never
+  # checkpointed still appears — it simply has no preview).
+  def session_state_digest(json)
+    state = Mnemosyne.safe_parse_json(json, nil)
+    return ['', 0] unless state.is_a?(Hash)
+
+    messages = state['messages'] || state[:messages]
+    return ['', 0] unless messages.is_a?(Array)
+
+    first_prompt = ''
+    turns = 0
+    messages.each do |message|
+      message = message.transform_keys(&:to_sym) if message.respond_to?(:transform_keys)
+      role = message[:role].to_s
+      text = session_message_text(message[:content])
+      first_prompt = text if role == 'user' && first_prompt.empty? && !text.empty?
+      turns += 1 if role == 'user' || (role == 'assistant' && !text.empty?)
+    end
+    [first_prompt, turns]
+  rescue StandardError
+    ['', 0]
+  end
+
+  # Message content may be a plain string or an array of multimodal parts.
+  def session_message_text(content)
+    text = case content
+           when String then content
+           when Array
+             content.map do |part|
+               if part.is_a?(Hash)
+                 (part['text'] || part[:text] || part['content'] || part[:content]).to_s
+               else
+                 part.to_s
+               end
+             end.join(' ')
+           else content.to_s
+           end
+    text.strip
+  end
+
+  # Rich digest for one head: registry row, stats, and the last exchanges of its
+  # checkpoint. Never invents history — an uncheckpointed head returns an empty
+  # timeline rather than a fabricated one.
+  def session_inspect(args)
+    sid = args['session_id'].to_s
+    return { error: 'session_inspect: session_id required' } if sid.empty?
+
+    row = Mnemosyne.db.execute(<<~SQL, [sid]).first
+      SELECT session_id, label, role, project, port, pid, aegis_summary, status,
+             started_at, last_seen, state_json, #{AGE_SQL} AS age_seconds
+        FROM aether_sessions
+       WHERE session_id = ?
+       LIMIT 1
+    SQL
+    return { error: "no such session: #{sid}" } unless row
+
+    view = session_explorer_view(row)
+    state = Mnemosyne.safe_parse_json(row['state_json'], nil)
+    history = []
+    if state.is_a?(Hash)
+      Array(state['messages'] || state[:messages]).each do |message|
+        message = message.transform_keys(&:to_sym) if message.respond_to?(:transform_keys)
+        text = session_message_text(message[:content])
+        next if text.empty?
+
+        text = "#{text[0, 1200]}…" if text.length > 1200
+        history << { role: message[:role].to_s, text: text }
+      end
+    end
+
+    {
+      session: view,
+      history: history.last(40),
+      state_bytes: row['state_json'].to_s.bytesize
+    }
+  rescue StandardError => e
+    { error: "session_inspect failed: #{e.class}: #{e.message}" }
+  end
+
+  # Permanently remove one head and, when the legacy schema carries the binding,
+  # its chronicle entries. A live head is protected unless the caller passes
+  # `force: true`; the daemon's own head can never be deleted.
+  def session_delete(args)
+    sid = args['session_id'].to_s
+    return { error: 'session_delete: session_id required' } if sid.empty?
+    if sid == Mnemosyne.current_session_id.to_s
+      return { error: 'session_delete: refuse to delete the daemon’s own head' }
+    end
+
+    row = Mnemosyne.db.execute(<<~SQL, [sid]).first
+      SELECT session_id, status, #{AGE_SQL} AS age_seconds
+        FROM aether_sessions
+       WHERE session_id = ?
+       LIMIT 1
+    SQL
+    return { error: "no such session: #{sid}" } unless row
+
+    live = row['status'].to_s == 'active' && row['age_seconds'].to_i <= Mnemosyne::Hydra::STALE_AFTER
+    if live && !args['force']
+      return { error: 'session_delete: session is live (pass force to delete anyway)' }
+    end
+
+    entries = 0
+    if Mnemosyne.db.execute('PRAGMA table_info(entries)').any? { |col| col['name'] == 'session_id' }
+      Mnemosyne.db.execute('DELETE FROM entries WHERE session_id = ?', [sid])
+      entries = Mnemosyne.db.changes.to_i
+    end
+    Mnemosyne.kick_session(session_id: sid)
+    { ok: true, session_id: sid, entries: entries }
+  rescue StandardError => e
+    { error: "session_delete failed: #{e.class}: #{e.message}" }
+  end
+
+  # The live heads of this very context, shaped like a peer's `/aether/sessions`
+  # answer so the cross-context view can merge both without special cases.
+  def live_sessions_payload
+    cutoff = "-#{Mnemosyne::Hydra::STALE_AFTER.to_i} seconds"
+    rows = Mnemosyne.db.execute(<<~SQL, [$project_root.to_s, cutoff])
+      SELECT session_id, label, role, project, port, pid, aegis_summary, last_seen,
+             #{AGE_SQL} AS age_seconds
+        FROM aether_sessions
+       WHERE project = ? AND status = 'active' AND last_seen >= datetime('now', ?)
+       ORDER BY last_seen DESC
+    SQL
+    rows.map do |row|
+      row = row.transform_keys(&:to_sym)
+      {
+        session_id: row[:session_id].to_s,
+        label: row[:label].to_s,
+        role: row[:role].to_s,
+        project: row[:project].to_s,
+        port: row[:port],
+        pid: row[:pid],
+        status: 'active',
+        effective_status: 'active',
+        age_seconds: row[:age_seconds].to_i,
+        last_seen: row[:last_seen],
+        aegis_summary: row[:aegis_summary].to_s,
+        live: true
+      }
+    end
+  rescue StandardError => e
+    warn "[Sessions] live payload failed: #{e.class}: #{e.message}"
+    []
+  end
+
+  # Live work across the whole æther: our own heads plus every reachable peer's.
+  # History is deliberately *not* shared across contexts — only running heads.
+  def aether_live_sessions
+    own = AetherLink.own_name
+    contexts = [{ name: own, path: $project_root, own: true, sessions: live_sessions_payload }]
+
+    begin
+      AetherLink.discover!.each do |name, ctx|
+        next if ctx[:port].to_i == AetherLink.own_port.to_i
+
+        response = AetherLink.query(name, '/aether/sessions', {})
+        next unless response.is_a?(Hash) && response[:sessions].is_a?(Array)
+
+        contexts << { name: name, path: ctx[:path], own: false, sessions: response[:sessions] }
+      end
+    rescue StandardError => e
+      warn "[Sessions] cross-context discovery failed: #{e.class}: #{e.message}"
+    end
+
+    { own: own, contexts: contexts }
   end
 
   # Classify a queued request into a Gist Bus flow label + companion key, so

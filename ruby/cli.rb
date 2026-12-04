@@ -26,6 +26,7 @@ require_relative 'instrumentarium/instrumenta'
 require_relative 'instrumentarium/prima_materia'
 require_relative 'mnemosyne/mnemosyne'
 require_relative 'magnum_opus/magnum_opus_engine'
+require_relative 'oracle/git_forge'
 
 class ÆtherCodexCLI
   def initialize
@@ -51,6 +52,7 @@ class ÆtherCodexCLI
     when 'repl'                        then chamber_mode
     when 'veil'                        then veil_mode
     when 'hydra'                       then hydra_mode
+    when 'forge', 'git-forge', 'gitforge' then forge_mode
     when 'read', 'cat', 'inspect', 'ov', 'write', 'new', 'mv', 'rename',
          'files', 'ast', 'grep', 'notes', 'mem', 'note', 'history', 'hist',
          'search', 'find', 'aegis', 'sessions', 'seal', 'seals',
@@ -545,6 +547,8 @@ class ÆtherCodexCLI
     puts "  logs tags        Configure tags: colors + enable/disable"
     puts "  veil             Check, configure, and repair Aether setup"
     puts "  hydra            Multi-headed parallel-worker terminal (tmux-style)"
+    puts "  forge            Generate atomic-commit queue via the flash model"
+    puts "  forge commit     Commit one suggestion (--subject/--body/--files)"
     puts "  config           Show configuration"
     puts "  context          Show the derived context (root, config, memory DB)"
     puts "  context init     Materialize a .aethercodex config here"
@@ -594,6 +598,53 @@ class ÆtherCodexCLI
   def hydra_mode
     require_relative 'oracle/hydra_terminal'
     HydraTerminal.start
+  end
+
+  # The flash-model atomic-commit smith, shared with the macOS shell. `forge`
+  # alone conjures the commit queue; `forge commit` commits a single suggestion.
+  #
+  # Flags are extracted *before* the action is read: `forge --root . --atomicity 7`
+  # used to consume `--atomicity` as the action and report "Unknown forge action".
+  def forge_mode
+    root = option_value('--root') || Dir.pwd
+    atomicity = (option_value('--atomicity') || '5').to_i
+    subject = option_value('--subject') || ''
+    body = option_value('--body') || ''
+    files = (option_value('--files') || '').split(',').map(&:strip).reject(&:empty?)
+    known = (option_value('--known') || '').split(',').map(&:strip).reject(&:empty?)
+
+    action = ARGV.first&.start_with?('-') ? 'generate' : (ARGV.shift || 'generate')
+
+    case action
+    when 'generate'
+      result = GitForge.generate(root: root, atomicity: atomicity)
+      if result[:error]
+        warn "forge: #{result[:error]}"
+        exit 1
+      end
+      puts JSON.pretty_generate(result[:suggestions])
+    when 'commit'
+      if subject.empty? || files.empty?
+        warn 'Usage: aetheroracle forge commit --subject S [--body B] --files a,b [--known a,b] [--root PATH]'
+        exit 1
+      end
+      puts JSON.pretty_generate(
+        GitForge.commit(root: root, subject: subject, body: body, files: files, known_files: known)
+      )
+    else
+      warn "Unknown forge action: #{action}"
+      warn 'Available: generate, commit'
+      exit 1
+    end
+  end
+
+  # Pull a `--flag value` pair out of ARGV (the value is consumed).
+  def option_value(name)
+    idx = ARGV.index(name)
+    return nil unless idx
+
+    ARGV.delete_at(idx)
+    ARGV.delete_at(idx) || nil
   end
 
   def chamber_mode

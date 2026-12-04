@@ -6,6 +6,22 @@ require_relative '../config'
 Boolean = TrueClass
 Number = Numeric
 
+# Ruby type (class or symbol) -> JSON Schema type name.
+# The DeepSeek/OpenAI function-calling schema only accepts the JSON Schema
+# vocabulary: object, array, string, integer, number, boolean, null.
+RUBY_TYPE_TO_JSON_TYPE = {
+  Hash      => 'object',
+  Array     => 'array',
+  String    => 'string',
+  Symbol    => 'string',
+  Integer   => 'integer',
+  Float     => 'number',
+  Numeric   => 'number',
+  TrueClass  => 'boolean',
+  FalseClass => 'boolean',
+  NilClass   => 'null'
+}.freeze
+
 # Prima Materia - The First Matter from which all tools are formed
 # Hermetic tool execution system with selective debug logging and argument truncation
 class PrimaMateria
@@ -398,11 +414,7 @@ class PrimaMateria
     spec.each_with_object({}) do |(key, value), hash|
       hash[key] = case key
                   when :type
-                    case value.to_s
-                    when 'TrueClass' then 'boolean'
-                    when 'Numeric' then 'number'
-                    else value.to_s.downcase
-                    end
+                    RUBY_TYPE_TO_JSON_TYPE[value] || value.to_s.downcase
                   when :items
                     # Recursively convert items schema
                     convert_param_spec_to_json_schema(value)
@@ -442,11 +454,14 @@ class PrimaMateria
 
       # Build properties from tool params using recursive conversion
       properties = {}
+      required   = []
       tool.params.each do |param_name, param_spec|
         properties[param_name.to_s] = convert_param_spec_to_json_schema(param_spec.to_h.except(:required, :normalize))
+        required << param_name.to_s if param_spec.is_a?(Hash) && param_spec[:required]
       end
 
       schema_entry[:function][:parameters][:properties] = properties
+      schema_entry[:function][:parameters][:required]   = required
       schema << schema_entry
     end
 

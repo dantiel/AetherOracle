@@ -88,17 +88,23 @@ a TTL (default 3600 s) and decays; expired ones are purged lazily on recall.
 Freshness is a voice in the score, and fragments share the polymorphic token
 substrate with notes.
 
-The promotion ladder (documented, not yet automated):
+The promotion ladder is now partially automated:
 
 1. **Fragment** — a transient working thought. Decays unless promoted.
+   (`fragment` / `recall_fragments`; Ouroboros `promote!` lifts sync-markers
+   into durable notes.)
 2. **Note** — a durable inscription (`remember`/`create_note`).
-3. **Skill** — a procedural unit: recipe-shaped knowledge (steps + tools),
-   reusable across contexts. The parent's forge may mint skills from the
-   harvest of its child contexts.
-4. **Axiom** — *gesichertes Wissen*: a note that survived repeated use and
-   contradiction; an invariant of the project cosmos. Promotion criteria:
-   stability across turns, corroboration by multiple contexts, and consensus
-   of the companions.
+3. **Axiom** — *gesichertes Wissen*: a note that has *settled* — an invariant
+   of the project cosmos. Promoted explicitly (`axiom_promote`) or by tag
+   (`axiomize!` promotes notes tagged `axiom`/`invariant`); `axiom_candidates`
+   surfaces corroborated notes for review without mutating anything.
+4. **Skill** — EMERGENT: not a rung *below* axiom but a *composition of*
+   several axioms. Axioms that share a non-generic tag (or a specific
+   subfolder context) crystallize into one reusable procedural unit
+   (`skill_emerge!`) recording its recipe (steps + tools), its constituent
+   axiom ids, and its provenance. Skills are **portable**: `skill_export`
+   yields a self-contained payload (axiom contents embedded) that
+   `skill_import` loads into another cosmos (deduped by content and name).
 
 ### Stufe 3 -- token substrate (implemented) and the neural horizon
 
@@ -130,3 +136,33 @@ algorithms are **lenses** over the same substrate:
 Horizon: embeddings replace tf weights, learned matrices replace cosine --
 a small neural Mnemosyne where notes themselves are the tokens, and each
 search algorithm collapses the quantum-gravity sink differently.
+
+### Stufe 4 -- emergent skills (implemented)
+
+The cascade's *emergent* rung. Where Ouroboros lifts a transient fragment into
+a durable note, Skills compose durable notes into a procedural unit. One axiom
+is a fact; several axioms that resonate (a shared domain tag, or a shared
+subfolder) compose a *capability*.
+
+* **Axiom status** — `project_notes.status` flips `note -> axiom` via
+  `Mnemosyne.axiom_promote` (explicit) or `axiomize!` (promotes notes tagged
+  `axiom`/`invariant`/`settled`). `axiom_candidates` is the non-mutating gaze:
+  it reports what *looks* axiomatic (tagged-but-unpromoted, or corroborated by
+  duplicated content) so the oracle surfaces before it acts.
+* **Emergence** — `skill_emerge!` clusters axioms by shared non-generic tags
+  (or a shared *specific* context — the bare project root is not a domain) and
+  crystallizes each cluster of >= `min_cluster` (default 2) axioms into a
+  `skills` row: `name`, `description`, `trigger`, `steps`, `tools`,
+  `axiom_ids`, `source_project`. Idempotent by name; optional flash
+  refinement (`flash.skill`) when a distinct fast model is configured.
+* **Extraction & loading** — `skill_export` produces a self-contained payload
+  (the skill plus its embedded axiom contents, `version: 1`); `skill_import`
+  loads it into another cosmos, re-minting axioms (deduped by content) and
+  promoting them. `skills_export`/`skills_import` move whole skill sets.
+* **Health** — `skills_audit` knows when the cascade is wrong: dangling axiom
+  references, skills with no steps, duplicate names. `aether veil --check`
+  reports skill health and fails non-zero on a broken skill set.
+
+The emergent rung closes the loop the documented ladder always implied: the
+cascade does not merely *store* settled knowledge — it *recombines* it into
+portable capability that one project cosmos can hand to another.
