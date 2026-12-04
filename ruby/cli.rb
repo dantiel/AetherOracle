@@ -53,7 +53,8 @@ class ÆtherCodexCLI
     when 'hydra'                       then hydra_mode
     when 'read', 'cat', 'inspect', 'ov', 'write', 'new', 'mv', 'rename',
          'files', 'ast', 'grep', 'notes', 'mem', 'note', 'history', 'hist',
-         'search', 'find', 'aegis', 'sessions', 'seal', 'seals'
+         'search', 'find', 'aegis', 'sessions', 'seal', 'seals',
+         'git-forge', 'forge'
       toolbelt_mode(command)
     when 'help', '-h', '--help'        then print_help
     when 'version', '-v', '--version'  then print_version

@@ -184,11 +184,11 @@ class Mnemosyne
         find(id)
       end
 
-      # The red thread's goal lens: the open sub-goals still awaiting action,
-      # each with its bound session (if any) — so a fresh head sees the shared
-      # agenda, not a private copy.
+      # The red thread's goal lens: only this session's own open sub-goals.
+      # Session-bound — a head never inherits another session's intentions.
+      # (No global fallback: an unbound head simply sees no agenda.)
       def thread_block(limit: 5)
-        intentions = agenda(limit: limit)
+        intentions = for_session(Mnemosyne.current_session_id, limit: limit)
         return nil if intentions.empty?
 
         lines = intentions.map do |i|

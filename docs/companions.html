@@ -54,9 +54,10 @@
   <h1>Companions.<br><span class="thin">The Twelve Facets.</span></h1>
   <p class="lede">
     One oracle, many voices. Each companion is a facet of the same mind — its own temperament, its own
-    temperature and thinking depth, its own gift. Four tools each: <code>_ask</code> (consult),
-    <code>_say</code> (speak), <code>_commit</code> (persist findings), <code>_suggest</code> (propose the
-    next step as a speech bubble).
+    temperature and thinking depth, its own gift. Four shared tools — one per verb, with the companion
+    passed as a parameter: <code>companion_ask</code> (consult), <code>companion_say</code> (speak),
+    <code>companion_commit</code> (persist findings), <code>companion_suggest</code> (propose the next
+    step as a speech bubble).
   </p>
 </header>
 
@@ -96,12 +97,12 @@
   <div class="wrap">
     <h2><span class="hsig">⚚</span> How companions work</h2>
     <p class="sub">Companion facets run with their own temperature/thinking profile; their
-    <code>_suggest</code> proposals render as clickable bubbles — one click executes the suggestion with
-    the companion's profile. In <a href="magnum-opus.html">seals</a>, milestones can be owned by a glyph,
-    delegating the step to the matching facet.</p>
+    <code>companion_suggest</code> proposals render as clickable bubbles — one click executes the
+    suggestion with the companion's profile. In <a href="magnum-opus.html">seals</a>, milestones can be
+    owned by a glyph, delegating the step to the matching facet.</p>
     <div style="margin-top: 20px; display: flex; flex-wrap: wrap;">
-      <span class="tag">owl_ask</span> <span class="tag">kitsune_commit</span>
-      <span class="tag">phoenix_say</span> <span class="tag">solomon_suggest</span>
+      <span class="tag">companion_ask</span> <span class="tag">companion_say</span>
+      <span class="tag">companion_commit</span> <span class="tag">companion_suggest</span>
       <span class="tag">seal_delegate</span>
     </div>
   </div>

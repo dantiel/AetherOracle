@@ -178,8 +178,8 @@ module CompanionPrograms
       COMPANION_TOOLS
     end
 
-    # Tools the MAIN agent gains for a set of active companions: their namespaced
-    # consult/suggest/say/commit tools plus the union of their curated domain tools.
+    # Tools the MAIN agent gains for a set of active companions: the shared generic
+    # companion tools (consult/suggest/say/commit) plus the union of their domain tools.
     def toolset(glyphs)
       glyphs = Array(glyphs).compact.map(&:to_sym)
       per    = glyphs.empty? ? [] : COMPANION_TOOLS

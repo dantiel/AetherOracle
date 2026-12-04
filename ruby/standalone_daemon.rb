@@ -803,6 +803,10 @@ class StandaloneDaemon
   # never killed.
   def self_heal_stalled_sessions
     own = Mnemosyne.current_session_id
+    # Empty sessions hold nothing to resurrect — drop them before the stall
+    # sweep, so a registered-but-never-used head is deleted instead of being
+    # re-adopted as a phantom. Live heads are untouched.
+    Mnemosyne.purge_empty_sessions(project: $project_root, exclude: own)
     stalled = Mnemosyne.stale_sessions(project: $project_root, exclude: own)
     healed = 0
 

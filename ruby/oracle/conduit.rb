@@ -233,78 +233,72 @@ class Conduit
       end
 
       cleaned = []
-      pending_tool_ids = []
       orphaned_count = 0
+      i = 0
 
-      messages.each do |msg|
+      # DeepSeek's strict rule: an assistant(tool_calls:[id1,id2]) must be
+      # IMMEDIATELY followed by one tool message per id — contiguous, in any
+      # order, with no other message interleaved. Walk the stream; for each
+      # assistant tool_calls either keep it + its contiguous tool replies, or
+      # strip the tool_calls (and drop the now-orphaned replies) so the body
+      # never trips the 400 "insufficient tool messages following tool_calls".
+      while i < messages.size
+        msg = messages[i]
+        unless msg.is_a?(Hash)
+          # Non-hash entries (e.g. a bare reminder string) pass through untouched.
+          cleaned << msg
+          i += 1
+          next
+        end
+
         role = msg[:role]
         tool_calls = msg[:tool_calls]
-        tool_call_id = msg[:tool_call_id]
 
-        # Drain pending tool ids from tool messages
-        if role == 'tool' && tool_call_id && pending_tool_ids.include?(tool_call_id)
-          pending_tool_ids.delete(tool_call_id)
-          cleaned << msg
+        # A tool message with no preceding assistant(tool_calls) is stale — drop it.
+        if role == 'tool'
+          i += 1
           next
         end
 
-        # If we encounter a new assistant with tool_calls while there are still
-        # pending tool ids from a previous assistant, that assistant is orphaned.
-        # Strip its tool_calls from the previous assistant immediately.
         if role == 'assistant' && tool_calls.is_a?(Array) && tool_calls.any?
-          unless pending_tool_ids.empty?
-            cleaned.reverse_each do |cmsg|
-              next unless cmsg[:role] == 'assistant' && cmsg[:tool_calls].is_a?(Array)
+          ids = tool_calls.map { |tc| tc.is_a?(Hash) ? (tc['id'] || tc[:id]).to_s : nil }.reject(&:empty?)
 
-              cmsg_tool_ids = cmsg[:tool_calls].map { |tc| tc['id'] || tc[:id] }
-              overlap = cmsg_tool_ids & pending_tool_ids
-              if overlap.any?
-                remaining = cmsg[:tool_calls].reject { |tc| pending_tool_ids.include?(tc['id'] || tc[:id]) }
-                orphaned_count += (cmsg[:tool_calls].size - remaining.size)
-                if remaining.any?
-                  cmsg[:tool_calls] = remaining
-                else
-                  cmsg.delete(:tool_calls)
-                  cmsg[:content] = "[Tool calls removed — responses missing] #{cmsg[:content]}"
-                end
-                pending_tool_ids -= overlap
-              end
-              break if pending_tool_ids.empty?
-            end
-            orphaned_count += pending_tool_ids.size
-            pending_tool_ids.clear
+          # Consume only contiguous tool messages whose id matches an outstanding
+          # call (each id exactly once). Stop at the first non-tool message,
+          # duplicate, or foreign id — DeepSeek needs an unbroken chain.
+          matched = []
+          j = i + 1
+          while j < messages.size
+            nxt = messages[j]
+            break unless nxt.is_a?(Hash) && nxt[:role] == 'tool' && nxt[:tool_call_id]
+            tid = nxt[:tool_call_id].to_s
+            break unless ids.include?(tid) && !matched.include?(tid)
+            matched << tid
+            j += 1
           end
-          tool_calls.map { |tc| tc['id'] || tc[:id] }.each { |id| pending_tool_ids << id }
-          cleaned << msg
-        elsif role == 'tool'
-          # Tool message with no matching pending id — skip it (stale)
+
+          if !ids.empty? && matched.sort == ids.sort
+            # Fully matched and contiguous: keep the assistant and its tool replies.
+            cleaned << msg
+            (i + 1...j).each { |k| cleaned << messages[k] }
+            i = j
+            next
+          end
+
+          # Orphaned (missing replies, empty ids, or a non-tool message broke the
+          # chain): strip the tool_calls so DeepSeek reads this as plain text.
+          orphaned_count += [ids.size, 1].max
+          m = msg.dup
+          m.delete(:tool_calls)
+          m[:content] = "[Tool calls removed — responses missing] #{m[:content]}"
+          cleaned << m
+          i += 1
           next
-        else
-          cleaned << msg
         end
-      end
 
-      unless pending_tool_ids.empty?
-        # Find and strip tool_calls from the last assistant message(s) that have
-        # unmatched pending ids. Walk backwards and patch.
-        cleaned.reverse_each do |msg|
-          next unless msg[:role] == 'assistant' && msg[:tool_calls].is_a?(Array)
-
-          msg_tool_ids = msg[:tool_calls].map { |tc| tc['id'] || tc[:id] }
-          overlap = msg_tool_ids & pending_tool_ids
-          if overlap.any?
-            remaining = msg[:tool_calls].reject { |tc| pending_tool_ids.include?(tc['id'] || tc[:id]) }
-            orphaned_count += (msg[:tool_calls].size - remaining.size)
-            if remaining.any?
-              msg[:tool_calls] = remaining
-            else
-              msg.delete(:tool_calls)
-              msg[:content] = "[Tool calls removed — responses missing] #{msg[:content]}"
-            end
-            pending_tool_ids -= overlap
-          end
-          break if pending_tool_ids.empty?
-        end
+        # User/system/assistant-without-tool_calls — keep as-is.
+        cleaned << msg
+        i += 1
       end
 
       if orphaned_count > 0

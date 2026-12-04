@@ -164,8 +164,11 @@ class Mnemosyne
         []
       end
 
-      # Hard-delete rows whose process has been silent past the prune horizon.
+      # Hard-delete rows whose process has been silent past the prune horizon,
+      # plus every empty session (no durable data at all). An empty session is a
+      # phantom head: registered, never did a turn, then crashed or closed.
       def prune!
+        purge_empty!
         Mnemosyne.db.execute(<<~SQL, ["-#{PRUNE_AFTER} seconds"])
           DELETE FROM aether_sessions
            WHERE status = 'closed'
@@ -174,6 +177,40 @@ class Mnemosyne
       rescue StandardError => e
         warn "[Hydra] prune! failed: #{e.class}: #{e.message}"
         nil
+      end
+
+      # Delete every session that holds no durable data whatsoever — no mid-flight
+      # resume state (state_json), no in-flight turn (live_turns), no finished-turn
+      # timeline (session_events), and no inscribed history (entries). A live head
+      # (active + heartbeating within STALE_AFTER) is never touched, so an
+      # idle-but-open session isn't yanked out from under its owner. Returns the
+      # number of rows deleted.
+      def purge_empty!(project: nil, exclude: nil)
+        conditions = [
+          "(state_json IS NULL OR state_json = '')",
+          "NOT EXISTS (SELECT 1 FROM live_turns lt WHERE lt.session_id = aether_sessions.session_id)",
+          "NOT EXISTS (SELECT 1 FROM session_events se WHERE se.session_id = aether_sessions.session_id)",
+          "NOT EXISTS (SELECT 1 FROM entries e WHERE e.session_id = aether_sessions.session_id)",
+          "(status != 'active' OR last_seen < datetime('now', ?))"
+        ]
+        params = ["-#{STALE_AFTER} seconds"]
+
+        unless project.to_s.empty?
+          conditions << 'project = ?'
+          params << project.to_s
+        end
+        unless exclude.to_s.empty?
+          conditions << 'session_id != ?'
+          params << exclude.to_s
+        end
+
+        Mnemosyne.db.execute(
+          "DELETE FROM aether_sessions WHERE #{conditions.join(' AND ')}", params
+        )
+        Mnemosyne.db.changes
+      rescue StandardError => e
+        warn "[Hydra] purge_empty! failed: #{e.class}: #{e.message}"
+        0
       end
 
       # Every session row in this project's æther — active, stale AND closed —
@@ -452,11 +489,14 @@ class Mnemosyne
       end
 
       # The red thread's roster lens: recent sessions (live first, then
-      # recently silent/closed), each with its last-known course. Unlike
-      # `summary_line` (live siblings only), this surfaces what a *finished or
-      # orphaned* sibling was last working on — so a fresh head can pick up the
-      # thread without being re-told. `all_sessions` already sorts last_seen
-      # DESC, so the freshest rows are windowed; each is tagged live/stale/closed.
+      # recently silent/closed), each reduced to its *metadata* — label/id and
+      # live/stale/closed status. The sibling's `aegis_summary` is deliberately
+      # NOT injected here: it carries that head's pending context, and weaving
+      # a foreign orientation into this turn is the cross-session bleed we
+      # guard against. The roster keeps continuity (who else is breathing); the
+      # summary stays session-private. `all_sessions` sorts last_seen DESC, so
+      # the freshest rows are windowed; each is tagged live/stale/closed.
+      # `max_aegis` is retained for call-site compatibility but is now inert.
       def thread_block(project: nil, exclude: nil, limit: 6, max_aegis: 100)
         rows = all_sessions(project: project, exclude: exclude).first(limit.to_i)
         return nil if rows.empty?
@@ -469,8 +509,7 @@ class Mnemosyne
           lines = live.map do |s|
             name = s[:label].to_s.strip
             name = s[:session_id].to_s if name.empty?
-            aegis = s[:aegis_summary].to_s.strip
-            "  - #{name}#{aegis.empty? ? '' : " — #{aegis[0, max_aegis]}"}"
+            "  - #{name}"
           end
           blocks << "SIBLING SESSIONS — live (#{live.size}):\n#{lines.join("\n")}"
         end
@@ -480,8 +519,7 @@ class Mnemosyne
             name = s[:label].to_s.strip
             name = s[:session_id].to_s if name.empty?
             status = s[:effective_status] == 'stale' ? 'stale' : 'closed'
-            aegis = s[:aegis_summary].to_s.strip
-            "  - #{name} [#{status}]#{aegis.empty? ? '' : " — #{aegis[0, max_aegis]}"}"
+            "  - #{name} [#{status}]"
           end
           blocks << "SIBLING SESSIONS — recently silent/closed (#{gone.size}):\n#{lines.join("\n")}"
         end

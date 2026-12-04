@@ -18,7 +18,11 @@ class Mnemosyne
   # being worked on.
   class RedThread
     class << self
-      def briefing(project: nil, exclude: nil, session_limit: 6, goal_limit: 5, max_aegis: 100)
+      # `exclude` defaults to :self — this head's own session is never a
+      # "sibling", so a caller that forgets the guard still can't leak the
+      # full roster. Pass an explicit `exclude:` (id or nil) to override.
+      def briefing(project: nil, exclude: :self, session_limit: 6, goal_limit: 5, max_aegis: 100)
+        exclude = Mnemosyne.current_session_id if exclude == :self
         blocks = []
         sessions = Hydra.thread_block(project: project, exclude: exclude,
                                       limit: session_limit, max_aegis: max_aegis)

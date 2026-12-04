@@ -9,7 +9,8 @@ module AetherOracle
     BRAIN_COMMANDS = %w[ask chamber dialog talk server config context task logs repl veil hydra
                         atlas --atlas map
                         read cat inspect ov write new mv rename files ast grep notes mem
-                        note history hist search find aegis sessions seal seals agenda intent].freeze
+                        note history hist search find aegis sessions seal seals git-forge forge
+                        agenda intent].freeze
 
     VERSION_FLAGS = %w[version -v --version].freeze
 

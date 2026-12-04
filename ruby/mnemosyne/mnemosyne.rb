@@ -998,6 +998,7 @@ end
     def proceed_session(session_id:) = Hydra.proceed(session_id: session_id)
     def stale_sessions(project: nil, exclude: nil) = Hydra.stale_sessions(project: project, exclude: exclude)
     def proceed_stale_sessions(project: nil, exclude: nil) = Hydra.proceed_stale(project: project, exclude: exclude)
+    def purge_empty_sessions(project: nil, exclude: nil) = Hydra.purge_empty!(project: project, exclude: exclude)
 
     def append_session_event(session_id:, kind:, payload: {}) = Hydra.append_event(session_id: session_id, kind: kind, payload: payload)
     def upsert_live_turn(session_id:, prompt: nil, phase: 'running', tool_calls: [], logs: [], answer: nil) = Hydra.upsert_live_turn(session_id: session_id, prompt: prompt, phase: phase, tool_calls: tool_calls, logs: logs, answer: answer)

@@ -4,6 +4,7 @@ require 'pathname'
 require_relative '../argonaut/argonaut'
 require_relative '../mnemosyne/mnemosyne'
 require_relative '../instrumentarium/symbolic_patch_file'
+require_relative '../../lib/aetheroracle/git_forge'
 
 # ── Toolbelt — the developer's CLI mirror of the oracle's instruments. ─────
 # Every command here is a thin terminal front-end over the same primitives the
@@ -27,7 +28,8 @@ module Toolbelt
     'search'  => 'search Mnemosyne notes + chronicle (--limit N)',
     'aegis'   => 'view / edit Aegis state (summary, tags, temp, thinking, dir)',
     'sessions' => 'Hydra sessions: list / monitor / stale / resume / resume-all / kill / prune',
-    'seal'    => "list / status / delegate Salomo's executive seals"
+    'seal'    => "list / status / delegate Salomo's executive seals",
+    'git-forge' => 'group working-tree changes into commits (0=monolith … 8=atomic)'
   }.freeze
 
   def run(command, args)
@@ -45,6 +47,7 @@ module Toolbelt
     when 'aegis'                then aegis(args)
     when 'sessions'             then sessions(args)
     when 'seal', 'seals'        then seal(args)
+    when 'git-forge', 'forge'   then git_forge(args)
     else usage
     end
   end
@@ -776,6 +779,95 @@ module Toolbelt
       owner = m[:owner].to_s.empty? ? '-' : m[:owner]
       deps = Array(m[:depends_on]).empty? ? '' : "  deps=#{m[:depends_on].inspect}"
       puts "  #{mark} ##{m[:id]} [#{m[:status]}] (#{owner}) #{m[:title]}#{deps}"
+    end
+  end
+
+  # ── git-forge — group + commit working-tree changes. ─────────────────────
+  #   aetheroracle git-forge [N]                 → interactive multi-select
+  #   aetheroracle git-forge --dry-run|--preview → preview only (no commit)
+  #   aetheroracle git-forge --all|-A            → commit every proposed commit
+  #   aetheroracle git-forge --commit i          → commit the i-th proposal
+  # N defaults to 8 (atomic); 0 is monolithic; 1..8 = directory-depth grouping.
+  def git_forge(args)
+    granularity     = 8
+    dry_run         = false
+    commit_all      = false
+    commit_indices  = []
+    message         = nil
+    root            = GitForge.repo_root(Argonaut.project_root)
+    explicit_action = false
+
+    until args.empty?
+      a = args.shift
+      case a
+      when '--all', '--commit-all', '--advance', '-a', '-A' then commit_all = true; explicit_action = true
+      when '--dry-run', '--preview', '-n'                  then dry_run = true; explicit_action = true
+      when '--message', '-m'                                then message = args.shift
+      when '--commit', '-c'                                 then commit_indices << args.shift.to_i; explicit_action = true
+      when /\A\d+\z/                                        then granularity = a.to_i
+      when /\Amono|monolithisch\z/i                          then granularity = 0
+      when /\Aatom|atomar|atomic\z/i                         then granularity = 8
+      else
+        warn "unknown git-forge flag: #{a}"
+      end
+    end
+
+    changes = GitForge.changes(root)
+    if changes.empty?
+      puts 'working tree clean — nothing to forge'
+      return
+    end
+
+    # Bare `git-forge` (no action flag) opens the interactive view when a TTY
+    # is attached; non-TTY falls back to a dry-run preview so scripts still
+    # get the plan without hanging on a raw-input loop.
+    return git_forge_interactive(granularity, root) unless explicit_action
+
+    ingots = GitForge.forge(changes, granularity: granularity, root: root)
+    render_forge_plan(ingots, granularity)
+
+    return if dry_run
+
+    if commit_all
+      ingots.each { |g| forge_commit(g, root, message) }
+    elsif commit_indices.any?
+      commit_indices.each do |i|
+        g = ingots[i - 1]
+        g ? forge_commit(g, root, message) : warn("no ingot ##{i}")
+      end
+    end
+  end
+
+  # Interactive forge: reuse the chamber's fullscreen multi-select view.
+  def git_forge_interactive(granularity, root)
+    unless $stdin.tty?
+      ingots = GitForge.forge(GitForge.changes(root), granularity: granularity, root: root)
+      render_forge_plan(ingots, granularity)
+      puts
+      puts 'non-interactive: pass --all/-A to commit, --commit i to pick, or --dry-run to preview'
+      return
+    end
+
+    require_relative 'chamber'
+    ÆtherChamber.new.run_forge_cli(granularity.to_s)
+  end
+
+  def render_forge_plan(ingots, granularity)
+    label = granularity.to_i <= 0 ? 'monolithisch' : "atomar · Granularität #{granularity}"
+    puts "── Git-Forge · #{ingots.size} Commit#{ingots.size == 1 ? '' : 's'} · #{label} ──"
+    ingots.each_with_index do |g, i|
+      puts "#{(i + 1).to_s.rjust(2)}) #{g.message}"
+      g.changes.each { |c| puts "      #{c.status}  #{c.path}" }
+    end
+  end
+
+  def forge_commit(ingot, root, message)
+    out, ok = GitForge.commit!(ingot, root: root, message: message)
+    if ok
+      puts "✓ committed: #{ingot.message}"
+    else
+      warn "✗ failed: #{ingot.message}"
+      warn out unless out.to_s.empty?
     end
   end
 end

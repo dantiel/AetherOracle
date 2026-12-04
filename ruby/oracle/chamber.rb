@@ -12,6 +12,7 @@ require_relative 'token_ledger'
 require_relative 'ui'
 require_relative 'shell'
 require_relative '../../lib/aetheroracle/version' unless defined?(AetherOracle::VERSION)
+require_relative '../../lib/aetheroracle/git_forge'
 begin
   require 'tty-reader'
   HAVE_TTY_READER = true
@@ -229,44 +230,79 @@ class ÆtherChamber
     puts TokenLedger.opening_line
     Readline.completion_proc = ->(s) { slash_commands.grep(/\A#{Regexp.escape(s)}/) } if HAVE_READLINE
 
+    input_crashes = 0
     loop do
-      line = read_prompt
-      break if line.nil?
-
-      if line.is_a?(Hash)
-        activate_focusable(line)
+      line = nil
+      begin
+        line = read_prompt
+      rescue Interrupt
+        puts
         next
-      end
-
-      input = line.strip
-      break if %w[exit quit].include?(input)
-      next if input.empty?
-
-      if input.start_with?('$')
-        enter_shell(input)
-        next
-      end
-
-      if input.start_with?('/')
-        handle_slash(input)
-        break if @quit
-      elsif input.casecmp?('help')
-        show_help
-      else
-        if @attached
-          attached_conjure(input)
-        else
-          conjure(input)
+      rescue StandardError => e
+        input_crashes += 1
+        report_crash('Eingabe', e)
+        if input_crashes >= 3
+          warn @palette.fail('  Zu viele aufeinanderfolgende Eingabe-Abstürze — Kammer beendet.')
+          break
         end
-        break if @quit
+        next
+      end
+      break if line.nil?
+      input_crashes = 0
+
+      begin
+        if line.is_a?(Hash)
+          activate_focusable(line)
+          next
+        end
+
+        input = line.strip
+        break if %w[exit quit].include?(input)
+        next if input.empty?
+
+        if input.start_with?('$')
+          enter_shell(input)
+          next
+        end
+
+        if input.start_with?('/')
+          handle_slash(input)
+          break if @quit
+        elsif input.casecmp?('help')
+          show_help
+        else
+          if @attached
+            attached_conjure(input)
+          else
+            conjure(input)
+          end
+          break if @quit
+        end
+      rescue StandardError => e
+        report_crash('Verarbeitung', e)
       end
     end
+    farewell
+  rescue Interrupt
+    puts
+    farewell
+  rescue StandardError => e
+    report_crash('Kammer', e)
+    farewell
+  ensure
     release_session_on_exit
     release_veil!
-    farewell
   end
 
   private
+
+  # Report a recovered error without killing the chamber. Every unhandled
+  # exception in the prompt loop lands here instead of raising: the practitioner
+  # sees the class + message (and a short backtrace) and the dialogue continues.
+  def report_crash(context, e)
+    warn "\e[31m!! #{context} abgestürzt: #{e.class}: #{e.message}\e[0m"
+    warn e.backtrace.first(6).join("\n") if e.backtrace
+  end
 
   # A slow heartbeat keeps this chamber's registry row fresh while it idles at
   # the prompt (between turns no Aegis write happens, yet the chamber is very
@@ -1408,12 +1444,15 @@ class ÆtherChamber
   end
 
   def release_veil!
-    return false if @veiled.empty?
+    return false if @veiled.nil? || @veiled.empty?
 
     @veiled.each { |g| CompanionPrograms.unveil(g) }
     @veiled.clear
     puts 'Der Schleier fällt -- das Orakel spricht wieder als ÆtherCodex.'
     true
+  rescue StandardError
+    @veiled&.clear
+    false
   end
 
   def resolve_persona(input)
@@ -2259,14 +2298,19 @@ class ÆtherChamber
         end
       end
     rescue StandardError => e
-      raise unless use_win && HAVE_WIN_CONSOLE && e.is_a?(ÆtherWinConsole::ConsoleInputError)
-
-      ÆtherWinConsole.end_raw_input
-      ÆtherWinConsole.disable!
+      # A transient failure in the prompt editor (console reader, mouse decode,
+      # rendering) degrades to plain line input instead of crashing the idle
+      # chamber. The native reader is always restored (raw→line mode) so the
+      # plain `$stdin.gets` fallback actually works — not just on ConsoleInputError.
+      warn "!! prompt editor degraded (#{e.class}: #{e.message}) -- falling back to line input"
+      if use_win && HAVE_WIN_CONSOLE
+        ÆtherWinConsole.end_raw_input
+        ÆtherWinConsole.reset!
+        ÆtherWinConsole.disable!
+      end
       @editor_win = nil
       use_win = false
       clear_inline_preview
-      $stderr.puts "!! native console reader unavailable (#{e.message}) -- falling back to line input" if $DEBUG
       return read_prompt_plain(initial)
     ensure
       @mouse_backend&.end_capture if bracketed || use_win
@@ -3473,7 +3517,7 @@ class ÆtherChamber
 
   def slash_commands
     %w[/help /aegis /morph /unmorph /personae /file /clear /history /config /context /tools
-       /tool /markdown /highlight /theme /cost /mouse /session-list /resume-session /session-resume /continue /edit /detach /exit]
+       /tool /markdown /highlight /theme /cost /mouse /session-list /resume-session /session-resume /continue /edit /detach /git-forge /exit]
   end
 
   # ---------------------------------------------------------------- slash --
@@ -3505,6 +3549,7 @@ class ÆtherChamber
     when '/session-list', '/sessions'      then session_list_cmd
     when '/resume-session', '/session-resume', '/resume' then resume_session_cmd(arg)
     when '/detach' then detach_daemon
+    when '/git-forge', '/forge' then git_forge_cmd(arg)
     when '/exit', '/quit' then @quit = true
     else
       puts "Unbekannter Befehl: #{cmd}"
@@ -3540,6 +3585,7 @@ class ÆtherChamber
       ['/resume',            'Sitzungs-Auswahl: unfertige Züge durchsehen + fortsetzen'],
       ['/resume-session <id|pid|#>', 'Sitzung direkt fortsetzen (Zustand + Verlauf laden)'],
       ['/detach',            'Daemon-Anheftung lösen (lokale Sitzung wieder aktiv)'],
+      ['/git-forge [0|8]',   'Commits schmieden: Vorschau, Auswahl, oder alle committen'],
       ['$',                  'π → ÆtherShell: Nushell-artige Daten-Pipelines (exit zurück)'],
       ['/exit, exit',        'Die Kammer verlassen']
     ]
@@ -3558,6 +3604,186 @@ class ÆtherChamber
     puts AthanorUI.table(['', 'Glyph', 'Begleiter', 'Key', 'Temp', 'Denken'], rows,
                        width: [terminal_width, 96].min, palette: @palette)
     puts @palette.dim('  * = aktuell entschleiert')
+  end
+
+  # One-shot entry for `aetheroracle git-forge` (bare, no flags): prepare the
+  # console (UTF-8 + VT on Windows) and open the interactive forge view. The
+  # Toolbelt CLI calls this so `aetheroracle git-forge` behaves like `/git-forge`.
+  def run_forge_cli(arg)
+    force_utf8_console
+    git_forge_cmd(arg)
+  end
+
+  # ── /git-forge — forge working-tree changes into commits. ────────────────
+  # /git-forge      → atomic preview (Granularität 8)
+  # /git-forge 0    → monolithic (one commit)
+  # /git-forge N    → directory-depth grouping at depth N (1..8)
+  # Shows a fullscreen multi-select: toggle commits, then commit the chosen
+  # ones (`c`) or advance everything (`Enter`/`a`).
+  def git_forge_cmd(arg)
+    root = GitForge.repo_root(Dir.pwd)
+    granularity = parse_forge_granularity(arg)
+    changes = GitForge.changes(root)
+
+    if changes.empty?
+      puts 'Arbeitsbaum sauber — nichts zu schmieden.'
+      return
+    end
+
+    ingots = GitForge.forge(changes, granularity: granularity, root: root)
+    options = ingots.map { |g| { label: g.message, files: g.files } }
+    label = granularity <= 0 ? 'monolithisch' : "atomar · Granularität #{granularity}"
+
+    result = fullscreen_multi_select(
+      options,
+      title: "Git-Forge · #{ingots.size} Commit#{ingots.size == 1 ? '' : 's'} · #{label}",
+      hint:  'Leertaste = auswählen · Enter/a = alle committen · c = Auswahl committen · Esc = abbrechen'
+    )
+
+    case result
+    when :all
+      ingots.each { |g| forge_commit_in_chamber(g, root) }
+    when Array
+      if result.empty?
+        puts 'Keine Auswahl getroffen — nichts committet.'
+      else
+        result.each { |i| forge_commit_in_chamber(ingots[i], root) }
+      end
+    when nil
+      puts 'Abgebrochen.'
+    end
+  end
+
+  def parse_forge_granularity(arg)
+    a = arg.to_s.strip
+    return 8 if a.empty?
+    return a.to_i if a.match?(/\A\d+\z/)
+    return 0 if a.match?(/mono|monolithisch/i)
+    return 8 if a.match?(/atom|atomar|atomic/i)
+
+    8
+  end
+
+  def forge_commit_in_chamber(ingot, root)
+    out, ok = GitForge.commit!(ingot, root: root)
+    if ok
+      puts "✓ #{ingot.message}"
+    else
+      puts "✗ fehlgeschlagen: #{ingot.message}"
+      puts out unless out.to_s.empty?
+    end
+  end
+
+  # Fullscreen multi-select. Returns :all (advance everything), an Array of
+  # selected indices, or nil (abort). Each option is { label:, files: }.
+  def fullscreen_multi_select(options, title: nil, hint: nil)
+    return read_multi_select_plain(options, title:, hint:) unless $stdin.tty?
+
+    selected = Array.new(options.size, false)
+    idx = 0
+    top = 0
+    result = nil
+    use_win = win_console_available?
+    if use_win
+      begin
+        ÆtherWinConsole.begin_raw_input
+      rescue StandardError
+        ÆtherWinConsole.disable!
+        use_win = false
+      end
+    end
+
+    STDOUT.print "\e[?1049h\e[2J\e[H"
+    begin
+      loop do
+        rows = [terminal_height.to_i - 8, 1].max
+        top = idx if idx < top
+        top = idx - rows + 1 if idx >= top + rows
+        redraw_multi_select(options, selected, idx, top, rows, title:, hint:)
+        input = use_win ? ÆtherWinConsole.next_input : tty_editor_input
+        break if input.nil?
+        next unless input.is_a?(Hash)
+
+        if input[:kind] == :key
+          case input[:action]
+          when :up, :ctrl_up            then idx = (idx - 1) % options.size
+          when :down, :ctrl_down        then idx = (idx + 1) % options.size
+          when :page_up                 then idx = [idx - rows, 0].max
+          when :page_down               then idx = [idx + rows, options.size - 1].min
+          when :home, :ctrl_home        then idx = 0
+          when :end, :ctrl_end          then idx = options.size - 1
+          when :enter, :return          then result = :all; break
+          when :escape, :ctrl_c         then result = nil; break
+          when :literal
+            ch = (input[:char] || '').to_s
+            case ch
+            when ' '                    then selected[idx] = !selected[idx]
+            when 'a', 'A'               then result = :all; break
+            when 'c', 'C'               then result = selected.each_index.select { |i| selected[i] }; break
+            end
+          end
+        elsif input[:kind] == :literal || input[:kind] == :paste
+          text = input[:text].to_s.gsub(/\r?\n/, ' ').strip
+          case text
+          when 'a', 'A', 'all', 'alle'  then result = :all; break
+          when 'c', 'C', 'commit'       then result = selected.each_index.select { |i| selected[i] }; break
+          end
+        end
+      end
+    rescue ÆtherWinConsole::ConsoleInputError
+      ÆtherWinConsole.disable!
+      use_win = false
+      ÆtherWinConsole.end_raw_input
+      STDOUT.print "\e[?1049l"
+      return read_multi_select_plain(options, title:, hint:)
+    ensure
+      STDOUT.print "\e[?1049l"
+      ÆtherWinConsole.end_raw_input if use_win
+    end
+
+    STDOUT.print "\n" if result.nil?
+    result
+  end
+
+  def redraw_multi_select(options, selected, idx, top, rows, title:, hint:)
+    out = +''
+    out << "  #{@palette.accent(title.to_s)}\n\n"
+
+    visible = options[top, rows] || []
+    visible.each_with_index do |opt, i|
+      real = top + i
+      box  = selected[real] ? @palette.accent('x') : ' '
+      mark = real == idx ? @palette.accent('>') : ' '
+      line = "  #{mark} [#{box}] #{truncate_visible(opt[:label].to_s, [terminal_width - 10, 20].max)}"
+      out << (real == idx ? line : @palette.dim(line)) << "\n"
+    end
+    (visible.size...rows).each { out << "\n" }
+
+    focused = options[idx]
+    if focused
+      files = Array(focused[:files])
+      out << "\n  #{@palette.dim("#{files.size} Datei#{files.size == 1 ? '' : 'en'}:")}\n"
+      files.first(3).each { |f| out << "    · #{truncate_visible(f, [terminal_width - 8, 20].max)}\n" }
+      out << "    · +#{files.size - 3} weitere\n" if files.size > 3
+    end
+
+    out << "\n"
+    out << @palette.dim("  #{hint}")
+    STDOUT.print "\e[H\e[J"
+    STDOUT.print out
+    STDOUT.flush
+  end
+
+  # Non-TTY fallback: numbered list, space/comma-separated selection.
+  def read_multi_select_plain(options, title: nil, hint: nil)
+    puts title.to_s unless title.to_s.empty?
+    options.each_with_index { |o, i| puts "#{(i + 1).to_s.rjust(2)}) #{o[:label]}" }
+    puts 'alle = a · Auswahl = 1,3 · abbrechen = Enter'
+    line = $stdin.gets&.strip || ''
+    return :all if line.match?(/\Aa(?:ll)?\z/i)
+    return nil if line.empty?
+
+    line.split(',').map(&:strip).map { |t| t.to_i - 1 }.select { |i| i >= 0 && i < options.size }
   end
 
   def attach_file(path)
