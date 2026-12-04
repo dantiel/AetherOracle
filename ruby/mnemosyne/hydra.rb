@@ -34,7 +34,11 @@ class Mnemosyne
       # restarts and multiple shells never collide on the same registry row.
       def generate_id
         host = Socket.gethostname.to_s.gsub(/[^a-zA-Z0-9_-]/, '-')[0, 24]
-        "#{host}-#{Process.pid}-#{SecureRandom.hex(4)}"
+        # Session ids are pure ASCII, but the sqlite3 gem binds an ASCII-8BIT
+        # (BINARY-encoded) String as a BLOB. A BLOB session_id never `=` a TEXT
+        # literal/bind, so `fetch_history(session_id:)` and `load_state` silently
+        # miss the row. Force UTF-8 so every write lands as TEXT.
+        "#{host}-#{Process.pid}-#{SecureRandom.hex(4)}".force_encoding(Encoding::UTF_8)
       end
 
       # JSON round-trips stringify symbol keys; the Oracle's resume_state
@@ -83,7 +87,7 @@ class Mnemosyne
             status     = 'active',
             last_seen  = CURRENT_TIMESTAMP
         SQL
-          [session_id.to_s, label.to_s, role.to_s, project.to_s, port, pid.to_i]
+          [session_id.to_s.force_encoding(Encoding::UTF_8), label.to_s, role.to_s, project.to_s, port, pid.to_i]
         session_id.to_s
       rescue StandardError
         nil
@@ -93,6 +97,7 @@ class Mnemosyne
       # registry's cached silhouette of that session's current orientation.
       def heartbeat(session_id: nil, aegis_summary: nil)
         sid = session_id || Mnemosyne.current_session_id
+        sid = sid.to_s.force_encoding(Encoding::UTF_8) if sid
         return nil if sid.nil? || sid.to_s.empty?
 
         if aegis_summary
@@ -119,6 +124,7 @@ class Mnemosyne
       # Mark a session closed (its process is shutting down or switching project).
       def close(session_id: nil)
         sid = session_id || Mnemosyne.current_session_id
+        sid = sid.to_s.force_encoding(Encoding::UTF_8) if sid
         return nil if sid.nil? || sid.to_s.empty?
 
         Mnemosyne.db.execute(<<~SQL, [sid.to_s])
@@ -175,7 +181,7 @@ class Mnemosyne
       # anything silent past the heartbeat window; this is the debug view that
       # surfaces the invisible: orphaned rows from crashed processes still
       # stamped 'active' but long dead. `stale` = alive past STALE_AFTER.
-      def all_sessions(project: nil, exclude: nil)
+      def all_sessions(project: nil, exclude: nil, hide_empty: false)
         conditions = []
         params = []
 
@@ -186,6 +192,9 @@ class Mnemosyne
         unless exclude.to_s.empty?
           conditions << 'session_id != ?'
           params << exclude.to_s
+        end
+        if hide_empty
+          conditions << "state_json IS NOT NULL AND state_json != ''"
         end
 
         where = conditions.empty? ? '' : "WHERE #{conditions.join(' AND ')}"
@@ -216,7 +225,7 @@ class Mnemosyne
       # Force-remove a session row (crashed head, orphaned editor, stuck slot).
       # Hard delete — unlike `close`, which only stamps status='closed'.
       def kick!(session_id:)
-        sid = session_id.to_s
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
         return nil if sid.empty?
 
         Mnemosyne.db.execute('DELETE FROM aether_sessions WHERE session_id = ?', [sid])
@@ -226,13 +235,57 @@ class Mnemosyne
         nil
       end
 
+      # Terminate the OS process owning a pid. Windows → `taskkill /F /PID`,
+      # everywhere else → SIGKILL. Returns true when the kill was issued (the
+      # process may already have been gone — that still means "not running").
+      def terminate_pid(pid)
+        pid = pid.to_i
+        return false if pid <= 0
+
+        if RUBY_PLATFORM =~ /mswin|mingw|cygwin/
+          system('taskkill', '/F', '/PID', pid.to_s, out: File::NULL, err: File::NULL)
+          $?.success?
+        else
+          Process.kill('KILL', pid)
+          true
+        end
+      rescue Errno::ESRCH, Errno::EPERM, StandardError
+        false
+      end
+
+      # Kill a session for real: terminate its owning OS process (by pid), then
+      # hard-delete the registry row. Unlike `kick!` (row only) or `close`
+      # (status stamp only), this silences the head itself. Refuses to kill the
+      # calling process. Returns an outcome hash, or nil when the row is missing.
+      def kill!(session_id:)
+        sid = session_id.to_s
+        return nil if sid.empty?
+
+        row = Mnemosyne.db.execute(
+          'SELECT session_id, pid FROM aether_sessions WHERE session_id = ?', [sid]
+        ).first
+        return nil unless row
+
+        pid = row['pid'].to_i
+        if pid == Process.pid
+          return { session_id: sid, pid: pid, terminated: false, skipped: true }
+        end
+
+        terminated = terminate_pid(pid)
+        kick!(session_id: sid)
+        { session_id: sid, pid: pid, terminated: terminated }
+      rescue StandardError => e
+        warn "[Hydra] kill! failed: #{e.class}: #{e.message}"
+        nil
+      end
+
       # Persist a session's durable runtime state — its mid-flight Oracle
       # resume_state (messages / tool_results / arts / answer) — as JSON on the
       # registry row, so a crash can be resumed seamlessly. `state: nil` clears
       # the snapshot (a clean turn leaves nothing in flight). Also refreshes the
       # heartbeat, since a checkpoint implies the head is alive.
       def save_state(session_id:, state: nil)
-        sid = session_id.to_s
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
         return nil if sid.empty?
 
         json = state.nil? ? nil : JSON.generate(serialize_state(state))
@@ -252,7 +305,7 @@ class Mnemosyne
       # Read a session's durable state back (the last persisted resume_state),
       # or nil when the row is missing or carries no snapshot.
       def load_state(session_id:)
-        sid = session_id.to_s
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
         return nil if sid.empty?
 
         row = Mnemosyne.db.execute(
@@ -266,13 +319,81 @@ class Mnemosyne
         nil
       end
 
+      # ── Durable live-turn + session-event substrate ────────────────────────
+      # The native editor renders a *foreign* head's in-flight turn from these
+      # two tables (read via the daemon's `live_state` / `session_events`
+      # commands). `live_turns` is a one-row-per-session silhouette (prompt /
+      # phase / tool-calls / answer) for the session selector's "operating"
+      # marker; `session_events` is the append-only event timeline the editor
+      # replays by revision cursor. Both are keyed by the same session_id the
+      # Hydra registry uses, so they align with `aether_sessions`.
+
+      # Next revision for a session's event timeline (monotonic, per session).
+      def next_revision(session_id)
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
+        row = Mnemosyne.db.execute(
+          'SELECT COALESCE(MAX(revision), 0) AS r FROM session_events WHERE session_id = ?', [sid]
+        ).first
+        (row ? row['r'] : 0).to_i + 1
+      rescue StandardError
+        1
+      end
+
+      # Append one event to a session's timeline. Returns the revision, or nil
+      # on failure. `payload` is JSON-serialized (deep-stringified).
+      def append_event(session_id:, kind:, payload: {})
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
+        return nil if sid.empty?
+        rev = next_revision(sid)
+        Mnemosyne.db.execute(
+          'INSERT INTO session_events (session_id, revision, kind, payload, created_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)',
+          [sid, rev, kind.to_s, JSON.generate(serialize_state(payload || {}))]
+        )
+        rev
+      rescue StandardError => e
+        warn "[Hydra] append_event failed: #{e.class}: #{e.message}"
+        nil
+      end
+
+      # UPSERT the live-turn silhouette for a session (one row per head).
+      def upsert_live_turn(session_id:, prompt: nil, phase: 'running', tool_calls: [], logs: [], answer: nil)
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
+        return nil if sid.empty?
+        Mnemosyne.db.execute(<<~SQL, [sid, prompt.to_s, phase.to_s, JSON.generate(serialize_state(tool_calls)), JSON.generate(serialize_state(logs)), answer])
+          INSERT INTO live_turns (session_id, prompt, phase, tool_calls_json, logs_json, answer, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+          ON CONFLICT(session_id) DO UPDATE SET
+            prompt = excluded.prompt,
+            phase = excluded.phase,
+            tool_calls_json = excluded.tool_calls_json,
+            logs_json = excluded.logs_json,
+            answer = excluded.answer,
+            updated_at = CURRENT_TIMESTAMP
+        SQL
+        sid
+      rescue StandardError => e
+        warn "[Hydra] upsert_live_turn failed: #{e.class}: #{e.message}"
+        nil
+      end
+
+      # Remove a session's live-turn silhouette (a clean turn leaves nothing in flight).
+      def clear_live_turn(session_id:)
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
+        return nil if sid.empty?
+        Mnemosyne.db.execute('DELETE FROM live_turns WHERE session_id = ?', [sid])
+        sid
+      rescue StandardError => e
+        warn "[Hydra] clear_live_turn failed: #{e.class}: #{e.message}"
+        nil
+      end
+
       # "Proceed" a crashed/closed session: re-adopt its identity in the current
       # process, restore its durable state, and stamp it active again. Returns
       # the resurrected session row (state under :state), ready for the caller
       # to continue seamlessly. The dead pid is replaced by the adopting
       # process, so the row is genuinely alive again.
       def proceed(session_id:)
-        sid = session_id.to_s
+        sid = session_id.to_s.force_encoding(Encoding::UTF_8)
         return nil if sid.empty?
 
         row = Mnemosyne.db.execute(
@@ -328,6 +449,44 @@ class Mnemosyne
           aegis.empty? ? name : "#{name} — #{aegis[0, max_aegis]}"
         end
         "CONCURRENT SESSIONS (#{sessions.size}): #{parts.join(' | ')}"
+      end
+
+      # The red thread's roster lens: recent sessions (live first, then
+      # recently silent/closed), each with its last-known course. Unlike
+      # `summary_line` (live siblings only), this surfaces what a *finished or
+      # orphaned* sibling was last working on — so a fresh head can pick up the
+      # thread without being re-told. `all_sessions` already sorts last_seen
+      # DESC, so the freshest rows are windowed; each is tagged live/stale/closed.
+      def thread_block(project: nil, exclude: nil, limit: 6, max_aegis: 100)
+        rows = all_sessions(project: project, exclude: exclude).first(limit.to_i)
+        return nil if rows.empty?
+
+        live = rows.select { |s| s[:effective_status] == 'active' }
+        gone = rows.reject { |s| s[:effective_status] == 'active' }
+
+        blocks = []
+        unless live.empty?
+          lines = live.map do |s|
+            name = s[:label].to_s.strip
+            name = s[:session_id].to_s if name.empty?
+            aegis = s[:aegis_summary].to_s.strip
+            "  - #{name}#{aegis.empty? ? '' : " — #{aegis[0, max_aegis]}"}"
+          end
+          blocks << "SIBLING SESSIONS — live (#{live.size}):\n#{lines.join("\n")}"
+        end
+
+        unless gone.empty?
+          lines = gone.map do |s|
+            name = s[:label].to_s.strip
+            name = s[:session_id].to_s if name.empty?
+            status = s[:effective_status] == 'stale' ? 'stale' : 'closed'
+            aegis = s[:aegis_summary].to_s.strip
+            "  - #{name} [#{status}]#{aegis.empty? ? '' : " — #{aegis[0, max_aegis]}"}"
+          end
+          blocks << "SIBLING SESSIONS — recently silent/closed (#{gone.size}):\n#{lines.join("\n")}"
+        end
+
+        blocks.join("\n") unless blocks.empty?
       end
     end
   end

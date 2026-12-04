@@ -26,9 +26,14 @@ _daemon_probe.rb
 *_probe*.txt
 tmp_shell_smoke.rb
 grep_out*.txt
+probe_*.rb
+probe_*.txt
+probe_*.json
+kill_ae.ps1
 
 # Scratch artifacts (stray shell-redirect outputs)
 /1000
+/2
 
 # OS cruft
 .DS_Store

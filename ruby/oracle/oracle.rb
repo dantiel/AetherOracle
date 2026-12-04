@@ -110,13 +110,17 @@ class Oracle
     # `Mnemosyne.current_session_id`).
     STATE_PERSIST_EVERY = 5.0
 
-    def persist_session_state(state, session_id: nil)
+    def persist_session_state(state, session_id: nil, force: false)
       sid = session_id || Thread.current[:hydra_session_id] || Mnemosyne.current_session_id
       return if sid.nil? || sid.to_s.empty?
       return unless defined?(Mnemosyne::Hydra) && Mnemosyne::Hydra.respond_to?(:save_state)
 
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      return if now - Thread.current[:oracle_last_state_persist].to_f < STATE_PERSIST_EVERY
+      # A forced persist (after a tool round or an assistant message) must not be
+      # starved by the throttle: it snapshots a half-turn that would otherwise be
+      # lost when the very next API call errors. The 5s throttle only applies to
+      # the cheap "nothing new yet" persist at the top of each loop iteration.
+      return if !force && now - Thread.current[:oracle_last_state_persist].to_f < STATE_PERSIST_EVERY
 
       Thread.current[:oracle_last_state_persist] = now
       Mnemosyne::Hydra.save_state(session_id: sid, state: state)
@@ -133,8 +137,88 @@ class Oracle
 
       Mnemosyne::Hydra.save_state(session_id: sid, state: nil)
       Thread.current[:oracle_last_state_persist] = 0.0
+      # Bound the WAL now that auto-checkpoint is off — a clean turn is the
+      # natural, infrequent point to ask for a non-blocking PASSIVE checkpoint.
+      Mnemosyne.checkpoint_if_due! if Mnemosyne.respond_to?(:checkpoint_if_due!)
     rescue StandardError
       nil
+    end
+
+    # ── Durable live-turn + session-event emission ───────────────────────────
+    # Best-effort mirrors of the crash-resume checkpoint: every turn also writes
+    # `live_turns` (one silhouette row per session) and `session_events` (the
+    # append-only timeline) so a *sibling* eye — the native editor's session
+    # selector + live-timeline render — sees an operating head's current prompt
+    # and progress without sharing a process. A no-op when no session is bound.
+
+    def live_session_id
+      Thread.current[:hydra_session_id] || Mnemosyne.current_session_id
+    end
+
+    def emit_session_event(kind, payload = {})
+      sid = live_session_id
+      return if sid.nil? || sid.to_s.empty?
+      return unless Mnemosyne.respond_to?(:append_session_event)
+      Mnemosyne.append_session_event(session_id: sid, kind: kind, payload: payload)
+    rescue StandardError
+      nil
+    end
+
+    # Emit `tool_call` events for the tool_results appended since the last
+    # emit (delta tracked by a per-turn cursor), so a live timeline never
+    # replays the same tool twice.
+    def emit_tool_events(tool_results)
+      from = Thread.current[:live_emitted_tools].to_i
+      payloads = tool_event_payloads(tool_results, from: from)
+      payloads.each { |p| emit_session_event('tool_call', p) }
+      Thread.current[:live_emitted_tools] = from + payloads.length
+    end
+
+    def sync_live_turn(prompt:, phase: 'running', tool_calls: [], answer: nil)
+      sid = live_session_id
+      return if sid.nil? || sid.to_s.empty?
+      return unless Mnemosyne.respond_to?(:upsert_live_turn)
+      Mnemosyne.upsert_live_turn(session_id: sid, prompt: prompt, phase: phase,
+                                 tool_calls: tool_calls, answer: answer)
+    rescue StandardError
+      nil
+    end
+
+    def clear_live_turn!
+      sid = live_session_id
+      return if sid.nil? || sid.to_s.empty?
+      return unless Mnemosyne.respond_to?(:clear_live_turn)
+      Mnemosyne.clear_live_turn(session_id: sid)
+    rescue StandardError
+      nil
+    end
+
+    # The turn's driving question: the last non-empty user message of the log.
+    def last_user_prompt(messages)
+      Array(messages).reverse_each do |m|
+        m = m.transform_keys(&:to_sym) if m.respond_to?(:transform_keys)
+        next unless m[:role].to_s == 'user'
+        text = case (c = m[:content])
+               when String then c
+               when Array  then c.map { |p| p.is_a?(Hash) ? (p['text'] || p[:text] || p['content'] || p[:content]).to_s : p.to_s }.join(' ')
+               else c.to_s
+               end
+        return text.to_s.strip unless text.to_s.strip.empty?
+      end
+      ''
+    end
+
+    # Tool-call payloads for the event timeline, from the persisted tool_results
+    # (each {id:, name:, result:, args:, execution_time:}). Results are stored as
+    # their UI preview so the timeline never bloats with full command output.
+    def tool_event_payloads(tool_results, from: 0)
+      Array(tool_results)[from..].to_a.compact.map do |tr|
+        tr = tr.transform_keys(&:to_sym) if tr.respond_to?(:transform_keys)
+        name = tr[:name].to_s
+        next nil if name.empty?
+        { name: name, args: tr[:args], execution_time: tr[:execution_time],
+          result: (Artificer.respond_to?(:ui_preview) ? Artificer.ui_preview(tr[:result], name: name) : tr[:result]) }
+      end.compact
     end
 
 
@@ -203,6 +287,16 @@ class Oracle
       }
       persist_session_state(Thread.current[:pause_state])
 
+      # Surface this turn to sibling eyes before the first API call: emit the
+      # driving prompt and open the live-turn silhouette so a connected editor
+      # shows "operating" (and the prompt) even mid-flight. The tool cursor is
+      # reset here so each tool round only appends the tools it actually ran.
+      prompt = last_user_prompt(messages)
+      Thread.current[:live_turn_prompt] = prompt
+      emit_session_event('user_message', message: prompt) unless prompt.empty?
+      sync_live_turn(prompt: prompt, phase: 'running')
+      Thread.current[:live_emitted_tools] = 0
+
       stream_initial_status msg_uuid, stream, set_temperature
 
       result = execute_divination_loop(messages, tools, reasoning, tool_results, arts, set_temperature,
@@ -214,12 +308,22 @@ class Oracle
         return [result || '<<empty>>', arts, tool_results]
       end
 
-      clear_session_state
+      # A clean turn persists its full transcript (messages/tool_results/arts/
+      # answer) as the session's durable state — not nil — so the Hydra registry
+      # keeps the conversation listable + resumable (/session-list and
+      # list_sessions both filter state_json != ''). Crash-resume "proceed"
+      # restores this very snapshot, so the whole conversation survives.
+      persist_session_state({ messages: messages, tool_results: tool_results, arts: arts, answer: result }, force: true)
+      clear_live_turn!
+      Mnemosyne.checkpoint_if_due! if Mnemosyne.respond_to?(:checkpoint_if_due!)
 
       [result || '<<empty>>', arts, tool_results]
     rescue Oracle::RestartException => e
       raise Oracle::RestartException, (ErrorHandler.handle_restart_exception e)
     rescue StandardError => e
+      # The turn tore — a sibling eye should not see a stale "operating" head.
+      clear_live_turn!
+      Mnemosyne.checkpoint_if_due! if Mnemosyne.respond_to?(:checkpoint_if_due!)
       ErrorHandler.handle_divination_error e, tool_results
     ensure
       # One-shot flash revert: restore the prior thinking level unless the oracle
@@ -330,6 +434,27 @@ class Oracle
         arts = collect_prelude_content arts, content
         stream_reasoning_content arts
 
+        # Persist the half-turn the moment the assistant has spoken (incl. any
+        # tool call), so a crash/error inside the subsequent tool execution can't
+        # strand a transcript with a tool_calls message but no tool result.
+        Thread.current[:pause_state] = {
+          messages: messages,
+          tool_results: tool_results,
+          arts: arts,
+          answer: answer
+        }
+        persist_session_state(Thread.current[:pause_state], force: true)
+
+        # Durable live mirror: the assistant has spoken (maybe queuing tool calls).
+        sync_live_turn(prompt: Thread.current[:live_turn_prompt],
+                       phase: tcalls.any? ? 'running' : 'answering', answer: content)
+
+        # Record the assistant's text as a timeline event. When tool calls follow
+        # this is an *intermediate* message (the final answer is emitted once the
+        # loop settles) — without this a restored/live timeline showed only tool
+        # cards and the last answer, dropping every message in between.
+        emit_session_event('assistant_message', answer: content) if content.present? && tcalls.any?
+
         # In reasoning mode, we should NOT process tool calls - reasoning models only provide reasoning
         unless reasoning
           tool_call_result = process_tool_calls tcalls, messages, tool_results, content, exec, arts, stream
@@ -340,6 +465,21 @@ class Oracle
           end
 
           if true == tool_call_result
+            # Tool round completed — snapshot the result so a resume doesn't
+            # re-execute the same call. Force: the 5s throttle must not swallow
+            # the freshest state right before the next (possibly failing) API call.
+            Thread.current[:pause_state] = {
+              messages: messages,
+              tool_results: tool_results,
+              arts: arts,
+              answer: answer
+            }
+            persist_session_state(Thread.current[:pause_state], force: true)
+            # Durable live mirror: append the tools this round actually ran, then
+            # refresh the silhouette so a sibling eye sees the fresh instrumenta.
+            emit_tool_events(tool_results)
+            sync_live_turn(prompt: Thread.current[:live_turn_prompt], phase: 'running',
+                           tool_calls: tool_event_payloads(tool_results), answer: answer)
             next
           end
         end
@@ -356,6 +496,10 @@ class Oracle
         end
         
         answer = content
+        # Final answer: emit it once so the live timeline closes the turn cleanly
+        # (the subsequent clean-end persist clears the live-turn silhouette).
+        emit_session_event('assistant_message', answer: content) if content.present?
+        sync_live_turn(prompt: Thread.current[:live_turn_prompt], phase: 'answering', answer: content)
         break
       end
 

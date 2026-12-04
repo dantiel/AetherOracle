@@ -223,6 +223,15 @@ class Conduit
     def sanitize_tool_call_messages(messages)
       return messages unless messages.is_a?(Array)
 
+      # JSON round-trips (state_json -> resume_state) stringify message keys, but
+      # the sanitizer below reads symbol keys. Normalize to symbol-keyed copies
+      # first, otherwise an orphaned assistant(tool_calls) that was persisted and
+      # resumed with string keys slips through untouched and trips DeepSeek's 400
+      # "insufficient tool messages following tool_calls message".
+      messages = messages.map do |m|
+        m.is_a?(Hash) ? m.each_with_object({}) { |(k, v), h| h[k.to_sym] = v } : m
+      end
+
       cleaned = []
       pending_tool_ids = []
       orphaned_count = 0
@@ -1152,9 +1161,10 @@ class Conduit
 
           stream_token_usage json, body[:model]
 
-          log_json(json: json.transform_values do |v|
-            v.to_s.truncate 200
-          end)
+          # log_json is silenced in production, but its argument is still evaluated
+          # eagerly — transforming a non-Hash (nil/Array) response here would crash
+          # the whole divination with `undefined method 'transform_values'`.
+          log_json(json: json.transform_values { |v| v.to_s.truncate 200 }) if json.is_a?(Hash)
         end
     rescue StandardError => e
       handle_api_error e

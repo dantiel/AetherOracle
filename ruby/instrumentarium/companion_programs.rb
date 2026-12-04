@@ -123,11 +123,13 @@ module CompanionPrograms
     }
   }.freeze
 
-  # Tools every companion owns, regardless of domain: propose a follow-up (suggest),
-  # Per-companion tool suffixes. Each active companion contributes four namespaced
-  # tools: ask (consult), suggest (propose), say (inform), commit (persist). They are
-  # near-identical across companions but scoped to the active glyph only.
-  COMPANION_SUFFIXES = %w[ask suggest say commit].freeze
+  # The four generic companion instruments: one per verb, shared across every
+  # glyph. Each takes a `companion:` glyph argument and validates activation.
+  #   companion_ask      — consult (pure voice)
+  #   companion_suggest  — propose a follow-up action (speech bubble)
+  #   companion_say      — inform the user (chat flow)
+  #   companion_commit   — persist self-state / facet note
+  COMPANION_TOOLS = %i[companion_ask companion_suggest companion_say companion_commit].freeze
 
   # Three grant tiers for suggestion execution. A clicked suggestion confers the
   # tier's toolset: spy stays read-only, scribe writes unconfirmed, executor
@@ -166,21 +168,21 @@ module CompanionPrograms
       Mnemosyne.companion_state(glyph)
     end
 
-    # Namespaced tools a single companion contributes.
-    def companion_tools(glyph)
-      COMPANION_SUFFIXES.map { |s| "#{glyph}_#{s}".to_sym }
+    # The generic companion instruments — one shared set for every glyph.
+    def companion_tools(_glyph = nil)
+      COMPANION_TOOLS
     end
 
     # Every companion tool name — used to strip them from the main agent's core set.
     def companion_tool_names
-      COMPANION_SKILLS.keys.flat_map { |g| companion_tools(g) }
+      COMPANION_TOOLS
     end
 
     # Tools the MAIN agent gains for a set of active companions: their namespaced
     # consult/suggest/say/commit tools plus the union of their curated domain tools.
     def toolset(glyphs)
       glyphs = Array(glyphs).compact.map(&:to_sym)
-      per    = glyphs.flat_map { |g| companion_tools(g) }
+      per    = glyphs.empty? ? [] : COMPANION_TOOLS
       domain = glyphs.flat_map { |g| Array(skill(g)&.dig(:tools)) }.map(&:to_sym).uniq
       (per + domain).uniq
     end
@@ -189,7 +191,7 @@ module CompanionPrograms
     # suggest/say/commit plus its domain tools — never its own consult tool.
     def self_toolset(glyph)
       glyph = glyph.to_sym
-      base = (%W[#{glyph}_suggest #{glyph}_say #{glyph}_commit].map(&:to_sym) +
+      base = (COMPANION_TOOLS - %i[companion_ask] +
         Array(skill(glyph)&.dig(:tools)).map(&:to_sym)).uniq
       return base unless reach_for(glyph) == :seer
 
@@ -288,6 +290,18 @@ module CompanionPrograms
       Array(Thread.current[:companion_glyphs]).compact.map(&:to_sym)
     end
 
+    # Union of the thread-local veil (set per-turn) and the persistent Aegis
+    # facet state. The latter is authoritative across threads: a chamber worker
+    # consults a companion veiled on the main thread.
+    def active_glyphs_all
+      (active_glyphs + Mnemosyne::Companion.active_glyphs).uniq
+    end
+
+    # True when the glyph is currently activated (veiled).
+    def active?(glyph)
+      active_glyphs_all.include?(glyph.to_sym)
+    end
+
     # Personality-driven reasoning temperament per companion (temperature + thinking).
     # The mapping lives alongside the personalities in instrumenta.rb; resolved lazily
     # so it is available regardless of require order.
@@ -320,11 +334,11 @@ module CompanionPrograms
         "Refinement: #{r[:refine_by]}",
         '',
         'KOMMUNIKATION (du besitzt nur deine Begleiter-Werkzeuge):',
-        "  - `#{glyph}_suggest(prompt:)` — schlage eine konkrete Folge-Handlung vor. Sie erscheint",
+        "  - `companion_suggest(companion: \"#{glyph}\", prompt:)` — schlage eine konkrete Folge-Handlung vor. Sie erscheint",
         '    als Sprechblase über deinem Avatar, nicht im Chat.',
-        "  - `#{glyph}_say(message:)` — sprich eine Info-Nachricht direkt zum Nutzer (erscheint im Chat).",
+        "  - `companion_say(companion: \"#{glyph}\", message:)` — sprich eine Info-Nachricht direkt zum Nutzer (erscheint im Chat).",
         '',
-        "ABSCHLUSS (immer, vor deiner Antwort): rufe #{glyph}_commit auf —",
+        "ABSCHLUSS (immer, vor deiner Antwort): rufe companion_commit(companion: \"#{glyph}\") auf —",
         'summary: dein verdichtetes Selbst nach dieser Handlung,',
         'facet_note: der wichtigste episodische Befund (mit links/tags).',
         'So wächst dein Gedächtnis mit jeder Handlung — du wirst zum Spezialisten deines Gebiets.',

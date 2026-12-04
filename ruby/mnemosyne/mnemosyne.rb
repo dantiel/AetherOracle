@@ -31,13 +31,14 @@ require_relative 'corpus'
 require_relative 'import'
 require_relative 'ouroboros'
 require_relative 'flash_aegis'
+require_relative 'red_thread'
 require_relative 'atlas'
 require_relative 'skills'
 
 class Mnemosyne
-  # The migration cascade below stamps `meta.db_version` up to 20; keep the
+  # The migration cascade below stamps `meta.db_version` up to 23; keep the
   # constant in agreement so "is the schema current?" checks stay truthful.
-  DB_VERSION = 20
+  DB_VERSION = 23
 
   # Single shared SQLite connection, reentrantly guarded. Concurrent Magnum Opus
   # task runners each drive their own engine thread; the connection is shared, so
@@ -53,6 +54,14 @@ class Mnemosyne
   BUSY_TIMEOUT_MS = 5000
   BUSY_RETRIES    = 12
   BUSY_BACKOFF    = 0.05
+
+  # Hard wall-clock backstop for memory I/O. The busy_timeout + retry ladder
+  # bounds *lock contention* (SQLITE_BUSY), but a stuck sibling can still pin the
+  # connection for the whole ladder — and WAL recovery on a multi-GB journal, a
+  # lost Monitor, or a wedged backoff sleep would stall indefinitely. This Timeout
+  # caps a single statement/transaction so an inscription can never hang a context.
+  MEMORY_IO_TIMEOUT = 30.0            # one guarded statement
+  MEMORY_TRANSACTION_TIMEOUT = 300.0  # one transaction (sound!/rebuild are bulk)
   STOP_WORDS = Set.new %w[
     the a an and of in to with on for is are am be was were it this that
     at by from as if or but so not into out about then
@@ -212,10 +221,14 @@ class Mnemosyne
       # durable against process death, only an OS crash may lose the tail.
       if mode == 'wal'
         db.execute('PRAGMA synchronous=NORMAL')
-        # Auto-checkpoint much earlier than SQLite's 1000-page default so a
-        # crashed sibling never leaves a multi-hundred-MB -wal for the next
-        # opener to recover/checkpoint (the "instances freeze at open" hang).
-        db.execute('PRAGMA wal_autocheckpoint=200')
+        # Auto-checkpoint DISABLED (0). With wal_autocheckpoint=N>0, once the WAL
+        # exceeds N pages EVERY commit fires a synchronous PASSIVE checkpoint that
+        # re-copies the (possibly multi-GB) WAL while holding the write lock -- so
+        # a pinned read-mark (an orphaned/stuck sibling session) turns every other
+        # session's `remember`/BEGIN IMMEDIATE into a busy_timeout queue and the
+        # turn appears to hang. We checkpoint explicitly instead, non-blocking
+        # PASSIVE, at safe points (reset_connection!, corpus.sound! end).
+        db.execute('PRAGMA wal_autocheckpoint=0')
       end
       mode
     rescue SQLite3::Exception
@@ -238,6 +251,18 @@ class Mnemosyne
       end
     end
 
+    # Wall-clock backstop for the shared connection's I/O. busy_timeout bounds
+    # lock contention at the native layer and the retry ladder bounds it at the
+    # Ruby layer, but neither can see a lost Monitor, a stuck backoff sleep, or
+    # WAL recovery re-reading a multi-GB journal. Timeout.timeout caps the whole
+    # path: Ruby-level waits (monitor, sleeps) are interrupted immediately, and a
+    # native sqlite3_step still returns inside busy_timeout so the deferred raise
+    # lands at the next safe point — never mid-statement, so the connection is
+    # never left half-written.
+    def with_memory_io_timeout(budget = MEMORY_IO_TIMEOUT, &blk)
+      Timeout.timeout(budget, &blk)
+    end
+
     # Wrap the shared connection's statement methods in DB_LOCK so concurrent
     # task threads never interleave SQLite I/O on the single connection. Uses a
     # Monitor (reentrant) -- a `transaction` block nests `execute` calls and must
@@ -250,7 +275,9 @@ class Mnemosyne
         unguarded = :"__mnemosyne_unguarded_#{meth}"
         db.singleton_class.send(:alias_method, unguarded, meth)
         db.singleton_class.send(:define_method, meth) do |*args, &blk|
-          lock.synchronize { Mnemosyne.with_busy_retry { send(unguarded, *args, &blk) } }
+          Mnemosyne.with_memory_io_timeout do
+            lock.synchronize { Mnemosyne.with_busy_retry { send(unguarded, *args, &blk) } }
+          end
         end
       end
 
@@ -264,7 +291,9 @@ class Mnemosyne
       if db.respond_to?(:transaction)
         db.singleton_class.send(:alias_method, unguarded_tx, :transaction)
         db.singleton_class.send(:define_method, :transaction) do |mode = :immediate, &blk|
-          lock.synchronize { Mnemosyne.with_busy_retry { send(unguarded_tx, mode, &blk) } }
+          Mnemosyne.with_memory_io_timeout(MEMORY_TRANSACTION_TIMEOUT) do
+            lock.synchronize { Mnemosyne.with_busy_retry { send(unguarded_tx, mode, &blk) } }
+          end
         end
       end
       db
@@ -293,18 +322,54 @@ class Mnemosyne
       true
     end
 
-    # Force a WAL checkpoint, default PASSIVE. PASSIVE never blocks on a sibling
-    # reader — an orphaned/stale session that still holds a WAL read-mark must
-    # not stall a memory write for the whole busy_timeout (let alone the
-    # busy-retry backoff ladder). TRUNCATE/FULL/RESTART all wait for readers and
-    # are reserved for explicit maintenance where blocking is acceptable; the
-    # end-of-turn path below therefore asks for PASSIVE explicitly.
+    # Force a WAL checkpoint. PASSIVE copies frames but never resets the -wal
+    # file, so it cannot bound WAL growth on its own — the -wal keeps growing for
+    # every commit even after a "complete" PASSIVE checkpoint (observed: a 289 MB
+    # journal). TRUNCATE is the mode that actually resets the -wal to zero once
+    # frames are copied; with a pinned sibling reader it copies what it can and
+    # returns busy=1 after busy_timeout — bounded, never a hang — so it is safe
+    # for periodic maintenance.
     def checkpoint!(mode = :passive)
       db = @db
       return nil unless db
-      db.execute("PRAGMA wal_checkpoint(#{mode})")
+      if mode == :truncate
+        # TRUNCATE is the only mode that resets the -wal file, but it blocks up
+        # to busy_timeout when a sibling connection pins a read-mark — the exact
+        # end-of-turn freeze that orphaned `ae` sessions caused (a pinned
+        # read-mark stalled every turn for the full busy_timeout). Run it on a
+        # short-lived private connection with a tiny busy_timeout: a pinned
+        # read-mark costs ~250 ms (never a stalled turn), and it never contends
+        # on the shared DB_LOCK monitor.
+        ck = SQLite3::Database.new(db_path)
+        begin
+          ck.busy_timeout = 250
+          ck.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        ensure
+          ck.close
+        end
+      else
+        db.execute("PRAGMA wal_checkpoint(#{mode})")
+      end
     rescue StandardError
       nil
+    end
+
+    # Throttle for end-of-turn WAL checkpoints (seconds). With
+    # wal_autocheckpoint=0 the WAL only shrinks when someone asks. A PASSIVE
+    # checkpoint copies frames but leaves the -wal file at full size, so a
+    # long-lived daemon that only ever chats grows the -wal without bound and
+    # re-introduces the very commit stalls we disabled. This runs a TRUNCATE
+    # checkpoint at most every CHECKPOINT_EVERY seconds: in the healthy case (no
+    # pinned reader) it is instantaneous and resets the -wal; when a stale
+    # sibling holds a read-mark it copies what it can and returns busy after
+    # busy_timeout — bounded, never a hang.
+    CHECKPOINT_EVERY = 30.0
+
+    def checkpoint_if_due!
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      return if now - Thread.current[:mnemosyne_last_checkpoint].to_f < CHECKPOINT_EVERY
+      Thread.current[:mnemosyne_last_checkpoint] = now
+      checkpoint!(:truncate)
     end
 
     def migrate(db)
@@ -684,12 +749,58 @@ class Mnemosyne
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '19')"
       end
 
-      # Version 20 — Emergent skills. A note promoted to AXIOM is marked via
+      if 20 > db_version
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '20')"
+      end
+
+      if 21 > db_version
+        # Revive the dead entries.session_id column: it existed only in some
+        # live DBs (orphaned by a manual ALTER) — never created by a migration,
+        # never written by Chronicle.record, never read by fetch_history.
+        entry_cols = db.execute('PRAGMA table_info(entries)').map { |r| r['name'] }
+        db.execute 'ALTER TABLE entries ADD COLUMN session_id TEXT' unless entry_cols.include?('session_id')
+        db.execute 'CREATE INDEX IF NOT EXISTS idx_entries_session ON entries (session_id)'
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '21')"
+      end
+
+      if 22 > db_version
+        # Durable live-turn + session-event substrate: the native editor reads a
+        # *sibling* head's in-flight turn from these two tables. live_turns holds
+        # one silhouette row per session (prompt / phase / tool-calls / answer);
+        # session_events is the append-only timeline the editor replays by cursor.
+        db.execute <<~SQL
+          CREATE TABLE IF NOT EXISTS live_turns (
+            session_id TEXT PRIMARY KEY,
+            prompt TEXT,
+            phase TEXT DEFAULT 'running',
+            tool_calls_json TEXT DEFAULT '[]',
+            logs_json TEXT DEFAULT '[]',
+            answer TEXT,
+            revision INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          )
+        SQL
+        db.execute <<~SQL
+          CREATE TABLE IF NOT EXISTS session_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL DEFAULT '{}',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          )
+        SQL
+        db.execute 'CREATE INDEX IF NOT EXISTS idx_session_events ON session_events (session_id, revision)'
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '22')"
+      end
+
+      # Version 23 — Emergent skills. A note promoted to AXIOM is marked via
       # `project_notes.status`; several axioms clustering around shared tags or
       # a shared context crystallize into a `skills` row (a reusable,
       # extractable/loadable procedural unit). The skill records its recipe
       # (steps + tools), its constituent axiom ids, and its source provenance.
-      if 20 > db_version
+      if 23 > db_version
         existing_note_columns = db.execute('PRAGMA table_info(project_notes)').map { |col| col['name'] }
         unless existing_note_columns.include?('status')
           db.execute "ALTER TABLE project_notes ADD COLUMN status TEXT DEFAULT 'note'"
@@ -710,8 +821,41 @@ class Mnemosyne
           );
         SQL
         db.execute 'CREATE INDEX IF NOT EXISTS idx_skills_name ON skills (name)'
-        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '20')"
+        db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '23')"
       end
+
+      # Self-healing aethernaut_manifest. Its canonical creation block sits
+      # nested inside `if 14 > db_version` (a historical de-indentation that
+      # folded the v15 gate into the v14 gate), so DBs already past v14 never
+      # minted the table while the rest of the cascade ran fine. Recreate the
+      # table (with the session_id binding column) on every open, independent of
+      # the stamped db_version — the same self-healing posture aegis_state gets
+      # below.
+      manifest_table = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='aethernaut_manifest'").first
+      if manifest_table.nil?
+        db.execute <<~SQL
+          CREATE TABLE aethernaut_manifest (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT DEFAULT 'suggestion',
+            aspect TEXT DEFAULT 'aegis',
+            glyph TEXT,
+            title TEXT,
+            body TEXT,
+            action TEXT,
+            payload TEXT DEFAULT '{}',
+            status TEXT DEFAULT 'pending',
+            priority INTEGER DEFAULT 0,
+            source TEXT,
+            session_id TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          );
+        SQL
+      end
+      manifest_cols = db.execute('PRAGMA table_info(aethernaut_manifest)').map { |col| col['name'] }
+      db.execute 'ALTER TABLE aethernaut_manifest ADD COLUMN session_id TEXT' unless manifest_cols.include?('session_id')
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_aethernaut_manifest_session ON aethernaut_manifest (session_id)'
+
       # Self-healing aegis_state. The Aegis orientation always reads/writes the
       # canonical append-only shape below, independent of the stamped
       # db_version. A divergent fork — notably the Swift port, which mints a
@@ -724,7 +868,7 @@ class Mnemosyne
       aegis_sql = aegis_table && aegis_table['sql'].to_s
       aegis_columns = db.execute('PRAGMA table_info(aegis_state)').map { |col| col['name'] }
       canonical_columns = %w[id tags summary temperature created_at working_dir thinking reasoning_effort model thinking_str]
-      singleton = aegis_sql.include?('CHECK (id = 1)') || aegis_sql.include?('CHECK(id=1)')
+      singleton = aegis_sql.to_s.include?('CHECK (id = 1)') || aegis_sql.to_s.include?('CHECK(id=1)')
       missing = %w[tags summary temperature created_at working_dir thinking_str] - aegis_columns
 
       if aegis_table.nil?
@@ -777,6 +921,91 @@ class Mnemosyne
         db.execute "INSERT INTO aegis_state (#{canonical_columns[1..].join(', ')}) SELECT #{selects.join(', ')} FROM aegis_state_legacy"
         db.execute 'DROP TABLE aegis_state_legacy'
       end
+
+      # Self-healing token substrate (Stufe 2/3 of the cascade). `fragments`
+      # and `memory_tokens` are canonically created inside `if 11 > db_version`;
+      # a divergent fork (notably the Swift port, which stamps its own meta
+      # version at or above every gate) can leave a DB past v11 with neither
+      # table while the rest of the cascade ran fine, so every vector query
+      # dies with "no such table: memory_tokens". Recreate both on every open,
+      # un-gated -- the same self-healing posture aethernaut_manifest and
+      # aegis_state get above. `memory_tokens` carries the v12 `kind` channel
+      # column; the indexes are idempotent.
+      fragments_table = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='fragments'").first
+      if fragments_table.nil?
+        db.execute <<~SQL
+          CREATE TABLE fragments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            content TEXT,
+            tags TEXT,
+            links TEXT,
+            context_path TEXT,
+            ttl INTEGER DEFAULT 3600,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          );
+        SQL
+      end
+
+      tokens_table = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_tokens'").first
+      if tokens_table.nil?
+        db.execute <<~SQL
+          CREATE TABLE memory_tokens (
+            unit_type TEXT NOT NULL,
+            unit_id INTEGER NOT NULL,
+            token TEXT NOT NULL,
+            weight REAL NOT NULL,
+            kind TEXT DEFAULT 'content'
+          );
+        SQL
+      end
+      token_cols = db.execute('PRAGMA table_info(memory_tokens)').map { |col| col['name'] }
+      db.execute "ALTER TABLE memory_tokens ADD COLUMN kind TEXT DEFAULT 'content'" unless token_cols.include?('kind')
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_memory_tokens_token ON memory_tokens (token)'
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_memory_tokens_unit ON memory_tokens (unit_type, unit_id)'
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_memory_tokens_kind ON memory_tokens (kind)'
+      # Composite (unit_type, token) serves the cosine_map hot path
+      # (WHERE unit_type = ? AND token IN (...)); with only the single-column
+      # token/unit indexes SQLite must merge 3.3M-token scans per recall.
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_memory_tokens_unit_token ON memory_tokens (unit_type, token)'
+
+      # Self-healing session_id type normalization. The sqlite3 gem binds an
+      # ASCII-8BIT (BINARY-encoded) Ruby String as a BLOB; legacy code built
+      # session ids from Socket.gethostname (BINARY on Windows) and stored them
+      # as BLOB. A BLOB session_id never `=` a TEXT bind under SQLite's UNIQUE /
+      # WHERE, so Hydra.register's `ON CONFLICT(session_id)` misses the old row
+      # and INSERTS a duplicate (same label, fresh id), while fetch_history /
+      # load_state silently return empty. Collapse value-duplicates, then cast
+      # every remaining BLOB to TEXT. Runs on every open (ungated) so a still-
+      # running legacy process re-introducing BLOB rows is cleaned on next boot.
+      begin
+        dups = db.execute(<<~SQL)
+          SELECT CAST(session_id AS TEXT) AS sid
+            FROM aether_sessions
+           GROUP BY CAST(session_id AS TEXT)
+          HAVING COUNT(*) > 1
+        SQL
+        dups.each do |d|
+          sid = d['sid'].to_s
+          rows = db.execute(
+            'SELECT id, status, state_json, last_seen FROM aether_sessions WHERE CAST(session_id AS TEXT) = ?',
+            [sid]
+          )
+          next if rows.size <= 1
+          keep = rows.max_by do |r|
+            [ (r['status'] == 'active' ? 1 : 0),
+              (r['state_json'].to_s.empty? ? 0 : 1),
+              r['last_seen'].to_s ]
+          end
+          rows.each do |r|
+            next if r['id'] == keep['id']
+            db.execute('DELETE FROM aether_sessions WHERE id = ?', [r['id']])
+          end
+        end
+        db.execute "UPDATE aether_sessions SET session_id = CAST(session_id AS TEXT) WHERE typeof(session_id) = 'blob'"
+        db.execute "UPDATE entries SET session_id = CAST(session_id AS TEXT) WHERE typeof(session_id) = 'blob'"
+      rescue SQLite3::Exception
+        nil
+      end
     end
 
     def tokenize(text)
@@ -812,13 +1041,18 @@ class Mnemosyne
     def heartbeat_session(session_id: nil, aegis_summary: nil) = Hydra.heartbeat(session_id: session_id, aegis_summary: aegis_summary)
     def close_session(session_id: nil) = Hydra.close(session_id: session_id)
     def active_sessions(project: nil, within: Hydra::STALE_AFTER, exclude: nil) = Hydra.active_sessions(project: project, within: within, exclude: exclude)
-    def all_sessions(project: nil, exclude: nil) = Hydra.all_sessions(project: project, exclude: exclude)
+    def all_sessions(project: nil, exclude: nil, hide_empty: false) = Hydra.all_sessions(project: project, exclude: exclude, hide_empty: hide_empty)
     def kick_session(session_id:) = Hydra.kick!(session_id: session_id)
+    def kill_session(session_id:) = Hydra.kill!(session_id: session_id)
     def save_session_state(session_id:, state: nil) = Hydra.save_state(session_id: session_id, state: state)
     def load_session_state(session_id:) = Hydra.load_state(session_id: session_id)
     def proceed_session(session_id:) = Hydra.proceed(session_id: session_id)
     def stale_sessions(project: nil, exclude: nil) = Hydra.stale_sessions(project: project, exclude: exclude)
     def proceed_stale_sessions(project: nil, exclude: nil) = Hydra.proceed_stale(project: project, exclude: exclude)
+
+    def append_session_event(session_id:, kind:, payload: {}) = Hydra.append_event(session_id: session_id, kind: kind, payload: payload)
+    def upsert_live_turn(session_id:, prompt: nil, phase: 'running', tool_calls: [], logs: [], answer: nil) = Hydra.upsert_live_turn(session_id: session_id, prompt: prompt, phase: phase, tool_calls: tool_calls, logs: logs, answer: answer)
+    def clear_live_turn(session_id:) = Hydra.clear_live_turn(session_id: session_id)
 
     # -- Notes --
     def get_note(note_id) = Notes.get_note(note_id)
@@ -934,15 +1168,15 @@ class Mnemosyne
 
     # -- AethernautManifest (Pythia's agenda) --
     def agenda(status: nil, limit: nil) = AethernautManifest.agenda(status: status, limit: limit)
-    def enqueue_intent(kind:, title:, aspect: nil, glyph: nil, body: nil, action: nil, payload: {}, priority: 0, source: nil) = AethernautManifest.enqueue(kind: kind, title: title, aspect: aspect, glyph: glyph, body: body, action: action, payload: payload, priority: priority, source: source)
+    def enqueue_intent(kind:, title:, aspect: nil, glyph: nil, body: nil, action: nil, payload: {}, priority: 0, source: nil, session_id: nil) = AethernautManifest.enqueue(kind: kind, title: title, aspect: aspect, glyph: glyph, body: body, action: action, payload: payload, priority: priority, source: source, session_id: session_id)
     def intent_act(intention) = AethernautManifest.act(intention)
     def intent_complete(id) = AethernautManifest.complete(id)
     def intent_dismiss(id, reason: nil) = AethernautManifest.dismiss(id, reason: reason)
     def intent_promote(id, priority) = AethernautManifest.promote(id, priority)
 
     # -- Chronicle --
-    def fetch_history(limit: 7, max_tokens: nil, include_tool_calls: false) = Chronicle.fetch_history(limit: limit, max_tokens: max_tokens, include_tool_calls: include_tool_calls)
-    def record(prompt: '', attachments: [], tags: nil, file: nil, execution_time: 0, tool_call_count: 0, timestamp: nil, answer: '', tool_calls: [], task_id: nil, step_id: nil, mode: nil) = Chronicle.record(prompt: prompt, attachments: attachments, tags: tags, file: file, execution_time: execution_time, tool_call_count: tool_call_count, timestamp: timestamp, answer: answer, tool_calls: tool_calls, task_id: task_id, step_id: step_id, mode: mode)
+    def fetch_history(limit: 7, max_tokens: nil, include_tool_calls: false, session_id: nil, siblings: false) = Chronicle.fetch_history(limit: limit, max_tokens: max_tokens, include_tool_calls: include_tool_calls, session_id: session_id, siblings: siblings)
+    def record(prompt: '', attachments: [], tags: nil, file: nil, execution_time: 0, tool_call_count: 0, timestamp: nil, answer: '', tool_calls: [], task_id: nil, step_id: nil, mode: nil, session_id: nil) = Chronicle.record(prompt: prompt, attachments: attachments, tags: tags, file: file, execution_time: execution_time, tool_call_count: tool_call_count, timestamp: timestamp, answer: answer, tool_calls: tool_calls, task_id: task_id, step_id: step_id, mode: mode, session_id: session_id)
     def truncate_tool_calls_by_priority(tool_calls) = Chronicle.truncate_tool_calls_by_priority(tool_calls)
     def truncate_hash_by_priority(hash, base_limit) = Chronicle.truncate_hash_by_priority(hash, base_limit)
     def get_entry(entry_id) = Chronicle.get_entry(entry_id)
@@ -989,6 +1223,7 @@ class Mnemosyne
                            tool_calls: tool_calls,
                            task_id: args[:task_id],
                            step_id: args[:step_id],
+                           session_id: args[:session_id] || Thread.current[:hydra_session_id],
                            mode: args[:mode])
         ensure
           $stdout = real_stdout if real_stdout
