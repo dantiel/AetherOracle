@@ -330,6 +330,9 @@ class Mnemosyne
         report[:removed].map! { |rel| { rel: rel } }
         woven = defined?(Atlas) ? Mnemosyne.atlas_weave!(kind: :sync, report: report) : nil
         meta_set('last_sync_at', started_at.utc.iso8601(3))
+        # Incremental syncs (the post-write observe path) never ran a full
+        # sound!, so the WAL only grew here. Bound it at safe points.
+        Mnemosyne.checkpoint_if_due! if Mnemosyne.respond_to?(:checkpoint_if_due!)
         report.merge(fragments: woven, git: git_paths.size, synced_at: meta_get('last_sync_at'))
       end
 

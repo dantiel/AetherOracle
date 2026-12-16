@@ -537,13 +537,33 @@ class PrimaMateria
   # cartographer re-sights the touched path (corpus graph + delta fragment
   # glow). Best-effort and config-gated (cartography.observe_edits) -- a
   # failure here must never break the tool result.
+  #
+  # CRITICAL: the re-sight (Corpus.observe! -> sync!) walks the whole tree,
+  # fingerprints every file, spawns a `git hash-object` per uncommitted file
+  # and reindexes the changed ones inside one SQLite transaction. On a large
+  # working set that is far too heavy to run synchronously on the flow thread:
+  # it blocks the patch response and, under memory pressure from a bloated
+  # WAL, could OOM the whole daemon (the "Ruby daemon exited" failure). So it
+  # runs off-thread, serialized by a mutex so a burst of edits coalesces into
+  # one re-sight at a time instead of piling concurrent transactions onto the
+  # shared DB connection.
+  OBSERVE_MUTEX = Mutex.new
+
   def observe_write(tool, args, out)
     return unless %w[create_file patch_file rename_file write_file].include?(tool)
     return if out.is_a?(Hash) && out[:error]
     return unless defined?(Mnemosyne) && Mnemosyne.respond_to?(:corpus_observe!)
 
     path = args[:path] || args[:to]
-    Mnemosyne.corpus_observe!(path) if path && !path.to_s.empty?
+    return unless path && !path.to_s.empty?
+
+    Thread.new do
+      begin
+        OBSERVE_MUTEX.synchronize { Mnemosyne.corpus_observe!(path) }
+      rescue StandardError
+        nil
+      end
+    end
   rescue StandardError
     nil
   end

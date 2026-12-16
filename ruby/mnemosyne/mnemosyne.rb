@@ -732,6 +732,51 @@ class Mnemosyne
       sighting_cols = db.execute('PRAGMA table_info(corpus_sightings)').map { |r| r['name'] }
       db.execute 'ALTER TABLE corpus_sightings ADD COLUMN git_hash TEXT' unless sighting_cols.include?('git_hash')
 
+      # Self-healing corpus graph (Stufe 0). corpus_nodes / corpus_edges /
+      # corpus_meta are canonically minted by the v14/v16 gates, but the same
+      # divergent-fork posture that orphans corpus_sightings above can leave a
+      # DB past those gates without them — every sounding then dies with
+      # "no such table: corpus_nodes". Recreate all three unconditionally, and
+      # rebuild their indexes, so the graph can never fail to exist.
+      db.execute <<~SQL
+        CREATE TABLE IF NOT EXISTS corpus_nodes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL,
+          path TEXT,
+          language TEXT,
+          name TEXT,
+          qualified_name TEXT,
+          symbol_type TEXT,
+          parent_name TEXT,
+          parent_type TEXT,
+          line INTEGER,
+          end_line INTEGER,
+          indent INTEGER,
+          content TEXT,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+      SQL
+      db.execute <<~SQL
+        CREATE TABLE IF NOT EXISTS corpus_edges (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source_id INTEGER,
+          target_id INTEGER,
+          kind TEXT,
+          meta TEXT,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+      SQL
+      db.execute <<~SQL
+        CREATE TABLE IF NOT EXISTS corpus_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT
+        );
+      SQL
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_corpus_nodes_kind ON corpus_nodes (kind)'
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_corpus_nodes_path ON corpus_nodes (path)'
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_corpus_edges_source ON corpus_edges (source_id)'
+      db.execute 'CREATE INDEX IF NOT EXISTS idx_corpus_edges_kind ON corpus_edges (kind)'
+
       if 17 > db_version
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '17')"
       end
@@ -744,6 +789,7 @@ class Mnemosyne
 
       session_cols = db.execute('PRAGMA table_info(aether_sessions)').map { |r| r['name'] }
       db.execute 'ALTER TABLE aether_sessions ADD COLUMN state_json TEXT' unless session_cols.include?('state_json')
+      db.execute 'ALTER TABLE aether_sessions ADD COLUMN aegis_tags TEXT' unless session_cols.include?('aegis_tags')
 
       if 19 > db_version
         db.execute "INSERT OR REPLACE INTO meta (key, value) VALUES ('db_version', '19')"

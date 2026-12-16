@@ -93,18 +93,20 @@ class Mnemosyne
         nil
       end
 
-      # Refresh a session's heartbeat. `aegis_summary` (when given) updates the
-      # registry's cached silhouette of that session's current orientation.
-      def heartbeat(session_id: nil, aegis_summary: nil)
+      # Refresh a session's heartbeat. `aegis_summary` / `aegis_tags` (when given)
+      # update the registry's cached silhouette of that session's current
+      # orientation, so sibling sessions see its tags beside its summary.
+      def heartbeat(session_id: nil, aegis_summary: nil, aegis_tags: nil)
         sid = session_id || Mnemosyne.current_session_id
         sid = sid.to_s.force_encoding(Encoding::UTF_8) if sid
         return nil if sid.nil? || sid.to_s.empty?
 
-        if aegis_summary
-          Mnemosyne.db.execute(<<~SQL, [aegis_summary.to_s, sid.to_s])
+        if aegis_summary || aegis_tags
+          Mnemosyne.db.execute(<<~SQL, [aegis_summary.to_s, aegis_tags.to_s, sid.to_s])
             UPDATE aether_sessions
                SET last_seen = CURRENT_TIMESTAMP,
                    aegis_summary = ?,
+                   aegis_tags = ?,
                    status = 'active'
              WHERE session_id = ?
           SQL
@@ -185,13 +187,18 @@ class Mnemosyne
       # (active + heartbeating within STALE_AFTER) is never touched, so an
       # idle-but-open session isn't yanked out from under its owner. Returns the
       # number of rows deleted.
+      # NOTE: editor heads are never judged "empty" by these tables — their
+      # durable conversation lives in the external PythiaFlowStore
+      # (`pythia_flow.<session_id>.db`), invisible to state_json/entries/events.
+      # Deleting them as phantoms orphans a live thread, so they are exempt.
       def purge_empty!(project: nil, exclude: nil)
         conditions = [
           "(state_json IS NULL OR state_json = '')",
           "NOT EXISTS (SELECT 1 FROM live_turns lt WHERE lt.session_id = aether_sessions.session_id)",
           "NOT EXISTS (SELECT 1 FROM session_events se WHERE se.session_id = aether_sessions.session_id)",
           "NOT EXISTS (SELECT 1 FROM entries e WHERE e.session_id = aether_sessions.session_id)",
-          "(status != 'active' OR last_seen < datetime('now', ?))"
+          "(status != 'active' OR last_seen < datetime('now', ?))",
+          "role != 'editor'"
         ]
         params = ["-#{STALE_AFTER} seconds"]
 
@@ -237,12 +244,17 @@ class Mnemosyne
         where = conditions.empty? ? '' : "WHERE #{conditions.join(' AND ')}"
         sql = <<~SQL
           SELECT session_id, label, role, project, port, pid,
-                 aegis_summary, status, started_at, last_seen,
+                 aegis_summary, status, started_at, last_seen, state_json,
                  CAST((julianday('now') - julianday(last_seen)) * 86400 AS INTEGER) AS age_seconds,
-                 CASE WHEN state_json IS NULL OR state_json = '' THEN 0 ELSE 1 END AS resumable
+                 CASE WHEN state_json IS NULL OR state_json = '' THEN 0 ELSE 1 END AS resumable,
+                 COALESCE(
+                   (SELECT MAX(se.created_at) FROM session_events se
+                     WHERE se.session_id = aether_sessions.session_id),
+                   last_seen
+                 ) AS last_message_at
             FROM aether_sessions
             #{where}
-           ORDER BY last_seen DESC
+           ORDER BY last_message_at DESC
         SQL
 
         Mnemosyne.db.execute(sql, params).map do |r|

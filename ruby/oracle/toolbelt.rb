@@ -498,7 +498,12 @@ module Toolbelt
   # restore its durable state (messages / tool_results / arts / answer), so the
   # head continues without losing mid-flight progress.
   def sessions_resume(sid)
-    session = Mnemosyne.proceed_session(session_id: sid)
+    # Resolve like `kill` does — index, pid, exact id, or unique substring — so
+    # `sessions resume 54769` finds the head named by its label's pid instead of
+    # requiring the full host-pid-token session_id.
+    target = resolve_session(sid)
+    abort "no session matching: #{sid}" unless target
+    session = Mnemosyne.proceed_session(session_id: target[:session_id])
     abort "session not found (or not resumable): #{sid}" unless session
     puts "resumed #{session[:session_id]} (#{session[:label]})"
   end
@@ -543,7 +548,8 @@ module Toolbelt
       return sessions[n - 1] if n >= 1 && n <= sessions.size
       by_pid = sessions.find { |s| s[:pid].to_i == n }
       return by_pid if by_pid
-      return nil
+      # Fall through — a numeric ref is usually the pid embedded in a label
+      # ("Pythia·54769") or id fragment; the pid column may have been re-adopted.
     end
 
     exact = sessions.find { |s| s[:session_id].to_s == t }

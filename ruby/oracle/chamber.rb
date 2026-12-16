@@ -91,16 +91,15 @@ class ÆtherChamber
       self
     end
 
-    # Weave the practitioner's word into the running chapter. Lands immediately
-    # once the worker has reached a boundary, otherwise waits in the pending
-    # queue until the next `arm`. Never blocks.
+    # Weave the practitioner's word into the running chapter at the next step
+    # boundary. Always defers to the pending queue, which `arm` flushes before
+    # the next API call — appending straight into @messages would land the weave
+    # between an assistant(tool_calls) message and its tool responses when the
+    # practitioner types mid-tool-call, tripping DeepSeek's "tool_calls must be
+    # followed by tool messages" 400. Never blocks.
     def amend(text)
       @mutex.synchronize do
-        if @messages
-          @messages << { role: 'user', content: text.to_s }
-        else
-          @pending << text.to_s
-        end
+        @pending << text.to_s
       end
       true
     end
@@ -3870,10 +3869,22 @@ class ÆtherChamber
       stamp = h[:created_at].is_a?(Time) ? h[:created_at].strftime('%H:%M:%S') : h[:created_at].to_s
       puts "-- #{i + 1}. #{stamp}  (#{tools} tools)"
       render_prompt_banner(h[:prompt])
-      ans = h[:answer].to_s.strip
-      puts ans.empty? ? '   (keine Antwort)' : ans
-      puts
+      render_history_answer(h[:answer])
     end
+  end
+
+  # Render a history answer through the same markdown path as live answers,
+  # so `/history` honours /markdown + /highlight exactly like a fresh turn.
+  def render_history_answer(answer)
+    ans = answer.to_s.strip
+    if ans.empty?
+      puts '   (keine Antwort)'
+    elsif @render_markdown
+      puts ÆtherTerminalMarkdown.render(ans, theme: @highlight ? @theme : nil)
+    else
+      puts ans
+    end
+    puts
   end
 
   def render_chronicle(limit, global: false)
@@ -3900,9 +3911,7 @@ class ÆtherChamber
       stamp = e[:created_at] || e[:timestamp]
       puts "-- #{stamp}  (#{e[:tool_call_count].to_i} tools)"
       render_prompt_banner(e[:prompt])
-      ans = e[:answer].to_s.strip
-      puts ans.empty? ? '   (keine Antwort)' : ans
-      puts
+      render_history_answer(e[:answer])
     end
   end
 
@@ -4270,17 +4279,28 @@ class ÆtherChamber
 
     all = Mnemosyne.all_sessions
     return nil if all.empty?
+    t = ref.to_s.strip
 
-    exact = all.find { |s| s[:session_id].to_s == ref }
+    exact = all.find { |s| s[:session_id].to_s == t }
     return exact if exact
 
-    by_pid = all.find { |s| s[:pid].to_s == ref }
+    by_pid = all.find { |s| s[:pid].to_s == t }
     return by_pid if by_pid
 
-    idx = ref.to_i
-    return all[idx - 1] if idx >= 1 && idx <= all.size
+    if t =~ /\A\d+\z/
+      idx = t.to_i
+      return all[idx - 1] if idx >= 1 && idx <= all.size
+    end
 
-    nil
+    # A practitioner names a head by the pid embedded in its label
+    # ("Pythia·54769") or a fragment of its id — the pid column may have been
+    # re-adopted (stale), so substring match on id/label/role as the last resort.
+    matches = all.select do |s|
+      s[:session_id].to_s.include?(t) ||
+        s[:label].to_s.include?(t) ||
+        s[:role].to_s.include?(t)
+    end
+    matches.size == 1 ? matches.first : nil
   end
 
   # Adopt a session's conversation: load its Chronicle history into @history so

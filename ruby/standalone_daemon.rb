@@ -173,6 +173,7 @@ class TurnGate
     @aborted = false
     @messages = nil
     @pending = []
+    @waiting = false
     @beat = beat
   end
 
@@ -208,12 +209,17 @@ class TurnGate
   def inject(text)
     @mutex.synchronize do
       return nil unless @held
-      unless @messages
-        @pending << text.to_s
-        return 0
-      end
-      @messages << { role: 'user', content: text.to_s }
-      @messages.size
+      deliver(text)
+    end
+  end
+
+  # ✎ Weave the user's word into the *running* chapter at the next step
+  # boundary — no ⏸ hold required (distinct from `inject`, which waits for an
+  # explicit hold). Lands at the next `arm` boundary, never mid-tool-call.
+  # Never blocks.
+  def amend(text)
+    @mutex.synchronize do
+      deliver(text)
     end
   end
 
@@ -245,11 +251,34 @@ class TurnGate
   def wait
     @mutex.synchronize do
       return :released unless @held
-      while @held
-        @cv.wait(@mutex, HEARTBEAT_INTERVAL)
-        @beat&.call if @held
+      @waiting = true
+      begin
+        while @held
+          @cv.wait(@mutex, HEARTBEAT_INTERVAL)
+          @beat&.call if @held
+        end
+      ensure
+        @waiting = false
       end
       @aborted ? :aborted : :released
+    end
+  end
+
+  private
+
+  # Deliver a woven word at the next safe boundary. Only append straight into
+  # the live messages when the worker is truly parked in #wait (the held step
+  # boundary); otherwise queue it in @pending for #arm to flush before the next
+  # API call. A weave typed while a tool call runs must never land between the
+  # assistant(tool_calls) message and its tool responses, or DeepSeek rejects
+  # the body with "tool_calls must be followed by tool messages".
+  def deliver(text)
+    if @waiting && @messages
+      @messages << { role: 'user', content: text.to_s }
+      @messages.size
+    else
+      @pending << text.to_s
+      @pending.size
     end
   end
 end
@@ -335,7 +364,7 @@ end
 # thread per request, HTTP/1.1 with Content-Length and Connection: close.
 class AetherHTTPServer
   STATUS_TEXT = {
-    200 => 'OK', 400 => 'Bad Request', 404 => 'Not Found',
+    200 => 'OK', 400 => 'Bad Request', 401 => 'Unauthorized', 404 => 'Not Found',
     405 => 'Method Not Allowed', 409 => 'Conflict',
     422 => 'Unprocessable Entity', 500 => 'Internal Server Error'
   }.freeze
@@ -385,12 +414,27 @@ class AetherHTTPServer
     if headers['content-length']
       body = client.read(headers['content-length'].to_i) || ''
     end
+    unless authorized?(path, headers)
+      write_response(client, 401, { error: 'unauthorized' }.to_json)
+      return
+    end
     status, payload = @handler.call(method, path, body)
     write_response(client, status, payload)
   rescue StandardError => e
     write_response(client, 500, { error: "#{e.class}: #{e.message}" }.to_json)
   ensure
     client.close rescue nil
+  end
+
+  # Cloud-mode gate: when AETHER_AUTH_TOKEN is set, every route except the
+  # heartbeat requires a matching `Authorization: Bearer <token>` header. The
+  # heartbeat stays open so a gateway can health-check the daemon.
+  def authorized?(path, headers)
+    token = ENV['AETHER_AUTH_TOKEN'].to_s.strip
+    return true if token.empty?
+    return true if path == '/aether/heartbeat'
+
+    headers['authorization'].to_s == "Bearer #{token}"
   end
 
   def write_response(client, status, json_body)
@@ -421,7 +465,7 @@ class StandaloneDaemon
   # own the worker), but `create_task` is a plain Mnemosyne insert and must never
   # wait behind a running computation: the UI's confirm has to answer at once.
   CONTROL_COMMANDS = %w[
-    ping activate_context interrupt pause_turn resume_turn weave_turn
+    ping activate_context interrupt pause_turn resume_turn weave_turn inject_turn
     aegis history sessions session_delete get_note remove_note usage
     list_tasks create_task remove_task recall user_response
     seal_create seal_list seal_status seal_delegate
@@ -455,6 +499,18 @@ class StandaloneDaemon
   SELF_HEAL_INTERVAL = 15   # seconds between caretaker sweeps
   KILL_TIMEOUT       = 10   # seconds to wait for a killed head to actually die
   HEARTBEAT_GRACE    = 2    # seconds to let a dead head's WAL read-mark release
+
+  # Weave §7 — the woven word a resumed turn receives when the caller sent none.
+  # Tells the model to continue at the tear, never re-run the prompt.
+  DEFAULT_RESUME_REMINDER =
+    'Der vorherige Durchlauf wurde unterbrochen (Zeitüberschreitung, Fehler oder Neustart). ' \
+    'Fahre genau an der Abbruchstelle fort und setze die begonnene Arbeit mit den Instrumenta fort — beginne nicht von vorn.'
+
+  # Weave §7 — the woven word a resumed turn receives when the caller sent none.
+  # Tells the model to continue at the tear, never re-run the prompt.
+  DEFAULT_RESUME_REMINDER =
+    'Der vorherige Durchlauf wurde unterbrochen (Zeitüberschreitung, Fehler oder Neustart). ' \
+    'Fahre genau an der Abbruchstelle fort und setze die begonnene Arbeit mit den Instrumenta fort — beginne nicht von vorn.'
 
   def initialize
     @stream = PipeStream.new
@@ -614,7 +670,12 @@ class StandaloneDaemon
       # becomes the next chapter's beginning — surface a one-click recovery
       # macro instead of a dead end. The last intention lives in Aegis.
       begin
-        last_intent = (Mnemosyne.aegis || {})[:summary].to_s
+        # The torn turn's true intent is the last user prompt, not the Aegis
+        # summary — the summary is orientation, the prompt is intent. The
+        # crash-resume checkpoint is already durable (the Oracle snapshots its
+        # pause_state every boundary), so hand Swift the session id to resume.
+        last_intent = torn_intent(request)
+        session_id = Thread.current[:hydra_session_id].to_s
         # The riss becomes an intention in Pythia's agenda (aspect: phoenix,
         # the facet that rises from failure) — recovery is not a dead end but
         # the next chapter already signed into the manifest.
@@ -633,7 +694,8 @@ class StandaloneDaemon
              prompt: 'Hier riss der Faden — weiterweben?',
              action: 'recover_last_intent',
              intent_id: intent && intent[:id],
-             last_intent: last_intent[0, 400])
+             last_intent: last_intent[0, 400],
+             session_id: (session_id.empty? ? nil : session_id))
       rescue Exception
         nil
       end
@@ -769,9 +831,15 @@ class StandaloneDaemon
   # Fan a notify frame out to every connected editor's socket.
   def notify_clients(session_id:, revision:, phase: nil)
     sinks = @sink_mutex.synchronize { @client_sinks.dup }
-    return if sinks.empty?
-    sinks.each do |sink|
-      emit_to(sink, type: 'notify', session_id: session_id, revision: revision, phase: phase)
+    if sinks.empty?
+      # STDIO mode has a single subscriber — the app's pipe. Fan the notify out
+      # to FRAME_IO so the native editor (and any future stdio client) sees the
+      # same live-session pulse the socket clients receive.
+      emit_to(FRAME_IO, type: 'notify', session_id: session_id, revision: revision, phase: phase)
+    else
+      sinks.each do |sink|
+        emit_to(sink, type: 'notify', session_id: session_id, revision: revision, phase: phase)
+      end
     end
   end
 
@@ -1262,8 +1330,6 @@ class StandaloneDaemon
       Mnemosyne.remove_note(args['id'])
     when 'history'
       history_with_state_fallback(args)
-    when 'sessions'
-      list_sessions
     when 'live_state'
       live_state(args)
     when 'session_events'
@@ -1292,12 +1358,6 @@ class StandaloneDaemon
     # -- Session explorer (heads + durable state; cross-context live view) --
     when 'sessions'
       session_roster
-    when 'session_inspect'
-      session_inspect(args)
-    when 'session_delete'
-      session_delete(args)
-    when 'aether_live_sessions'
-      aether_live_sessions
 
     # -- AethernautManifest (Pythia's agenda) --
     when 'agenda'
@@ -1399,6 +1459,8 @@ class StandaloneDaemon
       release_turn
     when 'weave_turn'
       weave_turn(args['text'])
+    when 'inject_turn'
+      inject_turn(args['text'])
 
     # -- Project config introspection / write (the native editor's config view) --
     when 'config'
@@ -1416,61 +1478,7 @@ class StandaloneDaemon
     end
   end
 
-  # Enumerate this project's sessions from the Hydra registry — one row per
-  # session with its turn count and a first-prompt preview — so the native
-  # editor can offer "continue a previous session". Reads the durable state_json
-  # transcript because legacy chronicle rows predate session_id attribution;
-  # the registry is the authoritative session list for this project's db.
-  def list_sessions
-    # One roster, every head: enumerate ALL of this project's sessions (active,
-    # stale AND closed) exactly like the CLI's `all_sessions` — NOT filtered to
-    # state_json != ''. Filtering on state_json hid every head that had not yet
-    # checkpointed a crash-resume snapshot (live agents, daemons mid-flight), so
-    # the app's selector diverged from the CLI. `resumable` now flags the subset
-    # that can actually be resumed; the preview falls back to the chronicle so a
-    # head still shows what it was last doing even without a state snapshot.
-    # LEFT JOIN the live-turn silhouette so a head with an uncompleted turn (one
-    # that started a prompt but never reached a clean finish — a crashed mid-turn
-    # head, or a turn still in flight) is flagged `unfinished` and carries its
-    # driving prompt for a "Continue" action. `live` stays the heartbeat signal
-    # (an actively breathing head), which is orthogonal to a pending turn.
-    rows = Mnemosyne.db.execute(<<~SQL, [$project_root.to_s]).map { |r| r.transform_keys(&:to_sym) }
-      SELECT s.session_id, s.label, s.aegis_summary, s.status, s.started_at, s.last_seen, s.state_json,
-             CAST((julianday('now') - julianday(s.last_seen)) * 86400 AS INTEGER) AS age_seconds,
-             lt.session_id AS live_session, lt.phase AS live_phase, lt.prompt AS live_prompt
-        FROM aether_sessions s
-        LEFT JOIN live_turns lt ON lt.session_id = s.session_id
-       WHERE s.project = ?
-       ORDER BY s.last_seen DESC
-    SQL
 
-    rows.map do |s|
-      first_prompt, turns = summarize_session_state(s[:state_json])
-      first_prompt, turns = summarize_chronicle_session(s[:session_id]) if first_prompt.empty?
-      {
-        session_id: s[:session_id],
-        label: s[:label],
-        first_prompt: first_prompt,
-        turns: turns,
-        resumable: !s[:state_json].to_s.strip.empty?,
-        aegis_summary: s[:aegis_summary],
-        status: s[:status],
-        live: s[:status] == 'active' && s[:age_seconds].to_i <= Mnemosyne::Hydra::STALE_AFTER,
-        unfinished: !s[:live_session].to_s.empty?,
-        live_phase: s[:live_phase],
-        live_prompt: s[:live_prompt].to_s,
-        started_at: s[:started_at],
-        last_seen: s[:last_seen]
-      }
-    end
-  end
-
-  # Live sessions of THIS context (actively breathing or crashed mid-turn), in
-  # the same row shape as `list_sessions` — the cross-context explorer and the
-  # LAN æther's /aether/sessions endpoint both consume this subset.
-  def live_sessions_payload
-    list_sessions.select { |s| s[:live] || s[:unfinished] }
-  end
 
   # Enumerate every ÆtherLink context (discovered peers + annotated siblings +
   # our own context) so the native editor can surface the whole resonant
@@ -1501,73 +1509,8 @@ class StandaloneDaemon
     { own: own, contexts: contexts }
   end
 
-  # Live sessions across the whole æther: our own context's live heads plus every
-  # reachable peer's — each tagged with its context name + path. Non-live history
-  # is deliberately excluded (the explorer scopes history to the current window's
-  # context); only *running* work is shared across the network.
-  def aether_live_sessions
-    own = AetherLink.own_name
-    contexts = [{ name: own, path: $project_root, own: true,
-                  sessions: live_sessions_payload }]
 
-    AetherLink.discover!.each do |name, ctx|
-      next if ctx[:port] == AetherLink.own_port
-      resp = AetherLink.query(name, '/aether/sessions', {})
-      next unless resp.is_a?(Hash) && resp[:sessions].is_a?(Array)
-      contexts << { name: name, path: ctx[:path], own: false, sessions: resp[:sessions] }
-    end
 
-    { own: own, contexts: contexts }
-  end
-
-  # Extract a first-user-prompt preview + turn count from a session's durable
-  # state_json (OpenAI-style role/content messages). Returns ['', 0] when the
-  # snapshot is empty or unparseable.
-  def summarize_session_state(json)
-    return ['', 0] if json.nil? || json.to_s.strip.empty?
-
-    state = Mnemosyne.safe_parse_json(json, nil)
-    return ['', 0] unless state.is_a?(Hash)
-
-    messages = state['messages'] || state[:messages]
-    return ['', 0] unless messages.is_a?(Array)
-
-    first_prompt = ''
-    turns = 0
-    messages.each do |m|
-      m = m.transform_keys(&:to_sym) if m.respond_to?(:transform_keys)
-      role = m[:role].to_s
-      text = case (c = m[:content])
-             when String then c
-             when Array  then c.map { |p| p.is_a?(Hash) ? (p['text'] || p[:text] || p['content'] || p[:content]).to_s : p.to_s }.join(' ')
-             else c.to_s
-             end
-      text = text.to_s.strip
-      first_prompt = text if role == 'user' && first_prompt.empty? && !text.empty?
-      turns += 1 if role == 'user' || (role == 'assistant' && !text.empty?)
-    end
-    [first_prompt, turns]
-  rescue StandardError
-    ['', 0]
-  end
-
-  # A session without a durable state snapshot still has its turns in the
-  # chronicle (entries). Surface the latest prompt + turn count so the session
-  # selector can preview a head that predates state_json checkpointing.
-  def summarize_chronicle_session(session_id)
-    row = Mnemosyne.db.execute(<<~SQL, [session_id.to_s]).first
-      SELECT prompt,
-             (SELECT COUNT(*) FROM entries e2 WHERE e2.session_id = e1.session_id) AS turns
-        FROM entries e1
-       WHERE session_id = ?
-       ORDER BY id DESC
-       LIMIT 1
-    SQL
-    return ['', 0] unless row
-    [(row['prompt'] || '').to_s.strip, (row['turns'] || 0).to_i]
-  rescue StandardError
-    ['', 0]
-  end
 
   # Durable in-flight live state (the `live_turns` table). With a session id:
   # that head's live turn; without: every live turn in this project. The native
@@ -1606,143 +1549,7 @@ class StandaloneDaemon
     { session_id: sid, revision: 0, events: [] }
   end
 
-  # Rich digest of ONE session for the native session explorer: the registry row
-  # plus an event-timeline reconstruction (last prompt, the tool calls that
-  # followed it, a compact per-turn history overview and statistics) — enough to
-  # choose and inspect a head without materializing its whole conversation.
-  def session_inspect(args)
-    sid = args['session_id'].to_s
-    return { error: 'session_inspect: session_id required' } if sid.empty?
 
-    reg = Mnemosyne.db.execute(<<~SQL, [sid]).first
-      SELECT session_id, label, role, project, port, pid, aegis_summary, status,
-             started_at, last_seen, state_json,
-             CAST((julianday('now') - julianday(last_seen)) * 86400 AS INTEGER) AS age_seconds
-        FROM aether_sessions
-       WHERE session_id = ?
-       LIMIT 1
-    SQL
-    return { error: "no such session: #{sid}" } unless reg
-    reg = reg.transform_keys(&:to_sym)
-
-    clip = ->(text, n) { t = text.to_s.strip; t.length > n ? t[0, n] + '…' : t }
-
-    rows = Mnemosyne.db.execute(<<~SQL, [sid])
-      SELECT revision, kind, payload, created_at
-        FROM session_events
-       WHERE session_id = ?
-       ORDER BY revision ASC
-    SQL
-    events = rows.map do |r|
-      { revision: r['revision'], kind: r['kind'],
-        payload: Mnemosyne.safe_parse_json(r['payload'], {}), created_at: r['created_at'] }
-    end
-
-    # Reconstruct turns from the timeline: a `user_message` opens a turn; the
-    # `tool_call`/`assistant_message` events that follow accumulate into it.
-    turns = []
-    cur = nil
-    events.each do |e|
-      p = e[:payload].is_a?(Hash) ? e[:payload] : {}
-      case e[:kind]
-      when 'user_message'
-        cur = { prompt: clip.call(p['message'] || p['prompt'], 400), tool_calls: [], answer: '' }
-        turns << cur
-      when 'tool_call'
-        cur ||= { prompt: '', tool_calls: [], answer: '' }
-        turns << cur if turns.empty? || !turns.last.equal?(cur)
-        cur[:tool_calls] << {
-          name: p['name'].to_s,
-          args: p['args'],
-          execution_time: p['execution_time'],
-          result: clip.call(p['result'], 300)
-        }
-      when 'assistant_message'
-        cur ||= { prompt: '', tool_calls: [], answer: '' }
-        turns << cur if turns.empty? || !turns.last.equal?(cur)
-        cur[:answer] = clip.call(p['answer'] || p['message'], 600)
-      end
-    end
-
-    # No event timeline (a legacy head that predates session_events) — fall back
-    # to the crash-resume snapshot so the explorer still previews the prompt.
-    if turns.empty?
-      first_prompt, = summarize_session_state(reg[:state_json])
-      turns = [{ prompt: clip.call(first_prompt, 400), tool_calls: [], answer: '' }] unless first_prompt.empty?
-    end
-
-    stats = {
-      total_events: events.size,
-      revisions: events.empty? ? 0 : events.last[:revision].to_i,
-      tool_calls: events.count { |e| e[:kind] == 'tool_call' },
-      user_messages: events.count { |e| e[:kind] == 'user_message' },
-      assistant_messages: events.count { |e| e[:kind] == 'assistant_message' },
-      turns: turns.size,
-      tool_time_total: events.sum { |e| (e[:payload].is_a?(Hash) ? (e[:payload]['execution_time'] || 0) : 0).to_f }
-    }
-
-    live = Mnemosyne.db.execute(<<~SQL, [sid]).first
-      SELECT prompt, phase, tool_calls_json, answer, updated_at
-        FROM live_turns
-       WHERE session_id = ?
-       ORDER BY updated_at DESC
-       LIMIT 1
-    SQL
-    live_digest = live ? {
-      prompt: live['prompt'].to_s,
-      phase: live['phase'].to_s,
-      tool_calls: Mnemosyne.safe_parse_json(live['tool_calls_json'], []),
-      answer: live['answer'].to_s,
-      updated_at: live['updated_at']
-    } : nil
-
-    {
-      session_id: reg[:session_id],
-      label: reg[:label],
-      role: reg[:role],
-      project: reg[:project],
-      pid: reg[:pid],
-      port: reg[:port],
-      status: reg[:status],
-      age_seconds: reg[:age_seconds].to_i,
-      started_at: reg[:started_at],
-      last_seen: reg[:last_seen],
-      aegis_summary: reg[:aegis_summary],
-      resumable: !reg[:state_json].to_s.strip.empty?,
-      first_prompt: turns.first&.dig(:prompt).to_s,
-      last_prompt: turns.last&.dig(:prompt).to_s,
-      statistics: stats,
-      turns: turns,
-      live: live_digest
-    }
-  rescue StandardError => e
-    { error: "session_inspect failed: #{e.class}: #{e.message}" }
-  end
-
-  # Permanently delete one head and every trace of its conversation: the registry
-  # row, the live-turn silhouette, the append-only event timeline, and any
-  # chronicle rows it owns. Refuses to delete the daemon's *own* bound session so
-  # a live head can't be removed out from under itself.
-  def session_delete(args)
-    sid = args['session_id'].to_s
-    return { error: 'session_delete: session_id required' } if sid.empty?
-
-    current = Mnemosyne.current_session_id.to_s
-    if !current.empty? && current == sid
-      return { error: 'session_delete: refuse to delete the live session' }
-    end
-
-    removed = {}
-    Mnemosyne.db.transaction do
-      Mnemosyne.db.execute('DELETE FROM session_events WHERE session_id = ?', [sid]); removed[:events]  = Mnemosyne.db.changes
-      Mnemosyne.db.execute('DELETE FROM live_turns     WHERE session_id = ?', [sid]); removed[:live]    = Mnemosyne.db.changes
-      Mnemosyne.db.execute('DELETE FROM entries        WHERE session_id = ?', [sid]); removed[:entries] = Mnemosyne.db.changes
-      Mnemosyne.db.execute('DELETE FROM aether_sessions WHERE session_id = ?', [sid]); removed[:session] = Mnemosyne.db.changes
-    end
-    { session_id: sid, deleted: true, removed: removed }
-  rescue StandardError => e
-    { error: "session_delete failed: #{e.class}: #{e.message}" }
-  end
  
   # `history` with a state_json fallback: legacy sessions never attributed their
   # chronicle rows (entries.session_id is NULL), so the session-scoped query is
@@ -2110,7 +1917,7 @@ class StandaloneDaemon
     # Adopt it as this flow's head so the chronicle inscribe, the crash-resume
     # checkpoint and the Hydra registry row all route to the same conversation.
     # Falls back to the daemon's own head when the caller passes none.
-    sid = args['session_id'].to_s
+    sid = (args['session_id'] || args['hydra']).to_s
     unless sid.empty?
       Thread.current[:hydra_session_id] = sid
       Mnemosyne.register_session(session_id: sid, role: 'oracle', project: $project_root, pid: Process.pid)
@@ -2137,7 +1944,31 @@ class StandaloneDaemon
     context = args['context'] || {}
     context = context.merge(project_root: $project_root) unless context[:project_root] || context['project_root']
 
-    reply = Aetherflux.channel_oracle_divination(params, tools: Instrumenta, context: context)
+    # Weave §7 — ALWAYS continue from the torn turn when one exists. A torn
+    # checkpoint carries `answer: nil` (the final answer is written only on the
+    # clean end), so a clean transcript is never mistaken for an in-flight one.
+    # No `resume` flag gates this: if a resumable state exists the oracle
+    # continues it; otherwise the turn starts fresh from the wire's messages.
+    # The state is persisted continuously (every loop boundary + forced after
+    # each tool round / assistant message), so a NEW oracle — even after the
+    # daemon exited — finds the exact tear and weaves on instead of re-running.
+    resume_state = nil
+    unless sid.empty?
+      loaded = Mnemosyne::Hydra.load_state(session_id: sid)
+      if torn_checkpoint?(loaded)
+        resume_state = loaded
+        resume_state[:tool_results] ||= []
+        resume_state[:arts] ||= { prelude: [] }
+        fresh = fresh_user_prompt(args, resume_state[:messages])
+        resume_state[:messages] << { role: 'user', content: fresh } if fresh
+        reminder = args['resume_reminder'].to_s.strip
+        reminder = DEFAULT_RESUME_REMINDER if reminder.empty?
+        resume_state[:messages] << { role: 'user', content: reminder }
+      end
+    end
+
+    reply = Aetherflux.channel_oracle_divination(params, tools: Instrumenta, context: context,
+                                                 resume_state: resume_state)
     normalize_held_reply(reply)
   end
 
@@ -2195,6 +2026,19 @@ class StandaloneDaemon
     { woven: !woven.nil?, messages: woven, active_flows: active_flow_count }
   end
 
+  # ✎ — weave the user's word into a *running* turn at its next step boundary,
+  # with no explicit ⏸ hold. The chapter absorbs the word and continues; it never
+  # unwinds. No in-flight turn → woven false, and the caller opens its own.
+  def inject_turn(text)
+    return { error: 'inject_turn: empty text' } if text.to_s.strip.empty?
+
+    gate = current_gate
+    return { woven: false, note: 'no running turn' } unless gate
+
+    count = gate.amend(text)
+    { woven: true, messages: count, active_flows: active_flow_count }
+  end
+
   # The gate of the main conversation turn (nil between turns). Companion and
   # task flows run independently beside it; ⏸/▶/weave are the user's hand on the
   # primary oracle chapter, so we target the most recently started oracle gate.
@@ -2217,11 +2061,14 @@ class StandaloneDaemon
   # The public silhouette of a sibling session for the Swift side — who/when and
   # its current Aegis orientation, never its reasoning or tool bodies.
   def session_view(session)
+    first_prompt, turns = session_state_digest(session[:state_json])
     { session_id: session[:session_id], label: session[:label], role: session[:role],
       project: session[:project], pid: session[:pid], port: session[:port],
       aegis_summary: session[:aegis_summary], started_at: session[:started_at],
       last_seen: session[:last_seen], status: session[:status],
       effective_status: session[:effective_status], age_seconds: session[:age_seconds],
+      last_message_at: session[:last_message_at],
+      first_prompt: first_prompt, turns: turns,
       resumable: session[:resumable] }
   end
 
@@ -2520,6 +2367,9 @@ class StandaloneDaemon
       key = (args['name'] || args['companion']).to_s
       { kind: :companion, label: companion_display(key), companion: key }
     when 'oracle', 'chat', 'conjuration'
+      # Flash-model side-channel (conjureFlash/conjureCourseDelta) — never a real
+      # turn, so it carries its own kind and stays invisible to ⏸/▶/weave/inject.
+      return { kind: :ephemeral, label: 'Ægis (flash)', companion: nil } if args['ephemeral']
       key = (args['companion'] || args['name']).to_s
       if key && !key.empty?
         { kind: :companion, label: companion_display(key), companion: key }
@@ -2535,6 +2385,99 @@ class StandaloneDaemon
     else
       { kind: :oracle, label: 'Pythia', companion: nil }
     end
+  end
+
+  # The torn turn's true intent: the last non-empty user message of the request,
+  # falling back to the Aegis summary when the wire carried no prompt (a CLI or
+  # task flow). The summary is orientation — the prompt is intent.
+  def torn_intent(request)
+    args = request['arguments'] || {}
+    Array(args['messages']).reverse_each do |m|
+      next unless m.is_a?(Hash) && m['role'].to_s == 'user'
+      text = m['content'].to_s.strip
+      return text unless text.empty?
+    end
+    (Mnemosyne.aegis || {})[:summary].to_s
+  end
+
+  # Weave §7 — a persisted checkpoint is resumable only when it is the torn half
+  # of a turn: `answer` stays nil through every mid-flight snapshot (it is
+  # written solely on the clean end), so a clean transcript is never mistaken
+  # for an in-flight one. The state must also carry a real transcript.
+  def torn_checkpoint?(state)
+    state.is_a?(Hash) &&
+      state[:messages].is_a?(Array) && state[:messages].any? &&
+      state[:answer].nil?
+  end
+
+  # The user's fresh word for a resumed turn: the explicit prompt wins; else the
+  # last user message of the wire that is not already the torn transcript's own
+  # tail. nil means "pure continue" (weiterweben) — no new prompt, only the
+  # woven reminder.
+  def fresh_user_prompt(args, resumed_messages)
+    explicit = (args['message'] || args['prompt']).to_s.strip
+    return explicit unless explicit.empty?
+    last_resumed = last_user_text(resumed_messages)
+    candidate = nil
+    Array(args['messages']).reverse_each do |m|
+      next unless m.is_a?(Hash) && m['role'].to_s == 'user'
+      candidate = m['content'].to_s.strip
+      break
+    end
+    return nil if candidate.nil? || candidate.empty?
+    return nil if candidate == last_resumed
+    candidate
+  end
+
+  def last_user_text(messages)
+    Array(messages).reverse_each do |m|
+      next unless m.is_a?(Hash)
+      role = m[:role] || m['role']
+      next unless role.to_s == 'user'
+      text = (m[:content] || m['content']).to_s.strip
+      return text unless text.empty?
+    end
+    nil
+  end
+
+  # Weave §7 — a persisted checkpoint is resumable only when it is the torn half
+  # of a turn: `answer` stays nil through every mid-flight snapshot (it is
+  # written solely on the clean end), so a clean transcript is never mistaken
+  # for an in-flight one. The state must also carry a real transcript.
+  def torn_checkpoint?(state)
+    state.is_a?(Hash) &&
+      state[:messages].is_a?(Array) && state[:messages].any? &&
+      state[:answer].nil?
+  end
+
+  # The user's fresh word for a resumed turn: the explicit prompt wins; else the
+  # last user message of the wire that is not already the torn transcript's own
+  # tail. nil means "pure continue" (weiterweben) — no new prompt, only the
+  # woven reminder.
+  def fresh_user_prompt(args, resumed_messages)
+    explicit = (args['message'] || args['prompt']).to_s.strip
+    return explicit unless explicit.empty?
+    last_resumed = last_user_text(resumed_messages)
+    candidate = nil
+    Array(args['messages']).reverse_each do |m|
+      next unless m.is_a?(Hash) && m['role'].to_s == 'user'
+      candidate = m['content'].to_s.strip
+      break
+    end
+    return nil if candidate.nil? || candidate.empty?
+    return nil if candidate == last_resumed
+    candidate
+  end
+
+  def last_user_text(messages)
+    Array(messages).reverse_each do |m|
+      next unless m.is_a?(Hash)
+      role = m[:role] || m['role']
+      next unless role.to_s == 'user'
+      text = (m[:content] || m['content']).to_s.strip
+      return text unless text.empty?
+    end
+    nil
   end
 
   def companion_display(key)
