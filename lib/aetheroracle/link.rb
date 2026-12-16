@@ -1,14 +1,15 @@
 # frozen_string_literal: true
 
-require 'net/http'
 require 'json'
+require_relative 'wire'
 
 module AetherOracle
   # The LINK tier — pure Ruby stdlib, no gems. Discovers oracle peers on the LAN
   # and routes turns over the limen.rb wire contract (scan 4550..4610,
-  # GET /aether/heartbeat, POST /aether/invoke). This is the aetherlink surface:
-  # a Windows/Linux box reaches the brain on a Mac over the same wire, with only
-  # Ruby installed — the aether is everywhere, and the voice finds it.
+  # GET /aether/heartbeat, POST /aether/invoke). A full https:// URL addresses a
+  # remote AetherCloud daemon instead (token via AETHER_TOKEN). This is the
+  # aetherlink surface: a Windows/Linux box reaches the brain over the same wire,
+  # with only Ruby installed — the aether is everywhere, and the voice finds it.
   module Link
     SCAN_RANGE = (4550..4610).freeze
     HEARTBEAT_PATH = '/aether/heartbeat'.freeze
@@ -20,14 +21,7 @@ module AetherOracle
     module_function
 
     def http_get(port, path, timeout: CONNECT_TIMEOUT)
-      uri = URI("http://127.0.0.1:#{port}#{path}")
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.open_timeout = timeout
-      http.read_timeout = READ_TIMEOUT
-      res = http.get(uri.path)
-      return nil unless res.code.to_i == 200
-
-      JSON.parse(res.body, symbolize_names: true)
+      AetherWire.http_get({ port: port }, path, timeout: timeout)
     rescue StandardError
       nil
     end
@@ -62,6 +56,18 @@ module AetherOracle
           port = Integer(peer, exception: false)
           port && port.between?(SCAN_RANGE.begin, SCAN_RANGE.end) ? { port: port, name: nil } : nil
         end
+    end
+
+    # Resolve a peer argument to a wire context: a full https:// URL addresses
+    # a remote (cloud) daemon using the token from AETHER_TOKEN; anything else
+    # resolves through LAN discovery. Returns { url:, token: } or { port: }.
+    def resolve_target(peer)
+      if peer =~ %r{\Ahttps?://}
+        { url: peer, token: ENV['AETHER_TOKEN'], port: nil }
+      else
+        target = find_peer(peer)
+        target && { port: target[:port] }
+      end
     end
 
     def print_peers
@@ -105,27 +111,18 @@ module AetherOracle
         exit 1
       end
 
-      target = find_peer(peer)
+      target = resolve_target(peer)
       if target.nil?
         warn "No peer found: #{peer}"
         exit 1
       end
 
-      uri = URI("http://127.0.0.1:#{target[:port]}#{INVOKE_PATH}")
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.open_timeout = CONNECT_TIMEOUT
-      http.read_timeout = READ_TIMEOUT
-      req = Net::HTTP::Post.new(uri, 'Content-Type' => 'application/json')
-      req.body = { prompt: prompt, type: 'chat', from_context: 'aetheroracle-cli' }.to_json
-
-      res = http.request(req)
-      unless res.code.to_i == 200
-        warn "invoke failed: HTTP #{res.code}"
+      body = AetherWire.http_post(target, INVOKE_PATH,
+                                  { prompt: prompt, type: 'chat', from_context: 'aetheroracle-cli' })
+      if body.nil?
+        warn 'invoke failed: no response'
         exit 1
-      end
-
-      body = JSON.parse(res.body, symbolize_names: true)
-      if body[:error]
+      elsif body[:error]
         warn "oracle error: #{body[:error]}"
         exit 1
       elsif body[:busy]
@@ -146,12 +143,12 @@ module AetherOracle
         warn 'Usage: aetheroracle manifest <peer>'
         exit 1
       end
-      target = find_peer(peer)
+      target = resolve_target(peer)
       if target.nil?
         warn "No peer found: #{peer}"
         exit 1
       end
-      info = http_get(target[:port], MANIFEST_PATH)
+      info = AetherWire.http_get(target, MANIFEST_PATH)
       if info.nil?
         warn "No manifest on #{peer}"
         exit 1
@@ -167,6 +164,9 @@ module AetherOracle
           puts "#{status} #{i[:glyph]} ##{i[:id]} [#{i[:kind]}] #{i[:title]}  (aspect: #{i[:aspect]}, prio: #{i[:priority]})"
         end
       end
+    rescue StandardError => e
+      warn "manifest failed: #{e.message}"
+      exit 1
     end
 
     # Sign an intention into a peer's manifest — inscribe a new sailor.
@@ -182,23 +182,17 @@ module AetherOracle
         warn 'No intention given. Usage: aetheroracle sign <peer> <kind> "intention"'
         exit 1
       end
-      target = find_peer(peer)
+      target = resolve_target(peer)
       if target.nil?
         warn "No peer found: #{peer}"
         exit 1
       end
-      uri = URI("http://127.0.0.1:#{target[:port]}#{MANIFEST_PATH}")
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.open_timeout = CONNECT_TIMEOUT
-      http.read_timeout = READ_TIMEOUT
-      req = Net::HTTP::Post.new(uri, 'Content-Type' => 'application/json')
-      req.body = { kind: kind, title: title, from_context: 'aetheroracle-cli' }.to_json
-      res = http.request(req)
-      unless res.code.to_i == 200
-        warn "sign failed: HTTP #{res.code}"
+      body = AetherWire.http_post(target, MANIFEST_PATH,
+                                  { kind: kind, title: title, from_context: 'aetheroracle-cli' })
+      if body.nil?
+        warn 'sign failed: no response'
         exit 1
       end
-      body = JSON.parse(res.body, symbolize_names: true)
       if body[:ok]
         i = body[:intention] || {}
         puts "Signed ##{i[:id]} [#{i[:kind]}] #{i[:glyph]} into #{target[:name] || peer}'s agenda"

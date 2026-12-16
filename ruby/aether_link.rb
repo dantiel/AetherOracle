@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 
-require 'net/http'
-require 'json'
 require_relative 'config'
+require_relative '../lib/aetheroracle/wire'
 
 # ÆtherLink — the bridge between contexts.
 # Discovers peer AetherCodex servers on localhost (ports 4550–4610)
@@ -69,6 +68,18 @@ module AetherLink
       @known_contexts[name]
     end
 
+    # The base URI for a context's endpoint: a remote `url` (https) or the
+    # local `http://127.0.0.1:port` LAN address.
+    def base_uri(ctx, endpoint)
+      AetherWire.base_uri(ctx, endpoint)
+    end
+
+    # Authorization header for a context that carries a token — a literal
+    # `token:` or a `token_env:` pointing at an environment variable.
+    def auth_header(ctx)
+      AetherWire.auth_header(ctx)
+    end
+
     # POST a JSON payload to a peer context's endpoint.
     # Returns parsed response body (symbolized keys) or nil on failure.
     # Stale contexts are marked and returned nil.
@@ -85,18 +96,7 @@ module AetherLink
       end
       ctx or return nil
 
-      uri = URI("http://127.0.0.1:#{ctx[:port]}#{endpoint}")
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.open_timeout = CONNECT_TIMEOUT
-      http.read_timeout = READ_TIMEOUT
-
-      request = Net::HTTP::Post.new(uri, 'Content-Type' => 'application/json')
-      request.body = payload.to_json
-
-      response = http.request(request)
-      return nil unless response.code.to_i == 200
-
-      JSON.parse(response.body, symbolize_names: true)
+      AetherWire.http_post(ctx, endpoint, payload, read_timeout: READ_TIMEOUT)
     rescue StandardError
       mark_stale(context_name)
       nil
@@ -115,7 +115,7 @@ module AetherLink
 
       discover! if @known_contexts.empty?
       ctx = lookup(context_name) or return nil
-      info = heartbeat_from(ctx[:port])
+      info = heartbeat_from_context(ctx)
       return nil unless info
       info[:busy] || false
     rescue StandardError
@@ -154,14 +154,7 @@ module AetherLink
       path = '/aether/manifest'
       path = "#{path}?#{qs.join('&')}" unless qs.empty?
 
-      uri = URI("http://127.0.0.1:#{ctx[:port]}#{path}")
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.open_timeout = CONNECT_TIMEOUT
-      http.read_timeout = READ_TIMEOUT
-      res = http.get(uri.request_uri)
-      return nil unless res.code.to_i == 200
-
-      JSON.parse(res.body, symbolize_names: true)
+      AetherWire.http_get(ctx, path, read_timeout: READ_TIMEOUT)
     rescue StandardError
       mark_stale(context_name)
       nil
@@ -221,10 +214,16 @@ module AetherLink
           entry[:description] = ann[:description] if ann[:description]
           entry[:tags]       = ann[:tags]       if ann[:tags]
           entry[:port]       = ann[:port]       if ann[:port] && entry[:port].nil?
+          entry[:url]        = ann[:url]        if ann[:url] && entry[:url].nil?
+          entry[:token]      = ann[:token]      if ann[:token] && entry[:token].nil?
+          entry[:token_env]  = ann[:token_env]  if ann[:token_env] && entry[:token_env].nil?
           entry[:annotated]  = true
         else
           @known_contexts[name] = {
             port:         ann[:port],
+            url:          ann[:url],
+            token:        ann[:token],
+            token_env:    ann[:token_env],
             path:         nil,
             capabilities: [],
             version:      nil,
@@ -240,17 +239,15 @@ module AetherLink
       end
     end
 
-    # GET /aether/heartbeat on a given port, return parsed info or nil.
+    # GET /aether/heartbeat on a given LAN port, return parsed info or nil.
     def heartbeat_from(port)
-      uri = URI("http://127.0.0.1:#{port}#{HEARTBEAT_PATH}")
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.open_timeout = CONNECT_TIMEOUT
-      http.read_timeout = READ_TIMEOUT
+      heartbeat_from_context(port: port)
+    end
 
-      response = http.get(uri.path)
-      return nil unless response.code.to_i == 200
-
-      JSON.parse(response.body, symbolize_names: true)
+    # GET /aether/heartbeat for a context (local port or remote url), return
+    # parsed info or nil. Honors the context's auth token.
+    def heartbeat_from_context(ctx)
+      AetherWire.http_get(ctx, HEARTBEAT_PATH, read_timeout: READ_TIMEOUT)
     rescue StandardError
       nil
     end

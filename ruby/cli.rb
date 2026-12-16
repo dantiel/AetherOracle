@@ -27,6 +27,7 @@ require_relative 'instrumentarium/prima_materia'
 require_relative 'mnemosyne/mnemosyne'
 require_relative 'magnum_opus/magnum_opus_engine'
 require_relative 'oracle/git_forge'
+require_relative 'aether_link'
 
 class ÆtherCodexCLI
   def initialize
@@ -53,6 +54,7 @@ class ÆtherCodexCLI
     when 'veil'                        then veil_mode
     when 'hydra'                       then hydra_mode
     when 'forge', 'git-forge', 'gitforge' then forge_mode
+    when 'cloud'                       then cloud_mode
     when 'read', 'cat', 'inspect', 'ov', 'write', 'new', 'mv', 'rename',
          'files', 'ast', 'grep', 'notes', 'mem', 'note', 'history', 'hist',
          'search', 'find', 'aegis', 'sessions', 'seal', 'seals',
@@ -251,6 +253,100 @@ class ÆtherCodexCLI
     else
       puts "Unknown context action: #{action}"
       puts 'Available: show | init [name] [--path DIR] | list'
+      exit 1
+    end
+  end
+
+  # AetherCloud — premium hosted contexts. `link` registers a remote HTTPS
+  # daemon (any AetherDaemon behind a gateway) as an annotated peer; `invoke`
+  # routes a turn to it over the WAN; `list` shows the remote roster.
+  def cloud_mode
+    action = ARGV.shift || 'list'
+
+    case action
+    when 'link', 'add'          then cloud_link
+    when 'list', 'status', 'ls' then cloud_list
+    when 'invoke', 'ask'        then cloud_invoke
+    when 'unlink', 'rm', 'del'  then cloud_unlink
+    else
+      puts "Unknown cloud action: #{action}"
+      puts 'Available: link <name> <url> [token] | list | invoke <name> "prompt" | unlink <name>'
+      exit 1
+    end
+  end
+
+  def cloud_link
+    name  = ARGV.shift
+    url   = ARGV.shift
+    token = ARGV.shift
+
+    if name.to_s.strip.empty? || url.to_s.strip.empty?
+      puts 'Usage: aether cloud link <name> <https-url> [token]'
+      puts '  url must point at the daemon root (e.g. https://proj.aethercloud.example).'
+      exit 1
+    end
+
+    url = url.strip.sub(%r{/+$}, '')
+    unless url.start_with?('https://', 'http://')
+      puts "Invalid url (must be https:// or http://): #{url}"
+      exit 1
+    end
+
+    entry = (CONFIG.contexts[name] || {}).merge(url: url, description: 'AetherCloud (remote)')
+    entry.delete(:port)
+    entry[:token] = token.strip unless token.to_s.strip.empty?
+
+    result = CONFIG.write_contexts(CONFIG.contexts.merge(name => entry))
+    puts "Linked cloud context '#{name}' → #{url}"
+    puts "  written to #{result[:path]}"
+    puts "  test: aether cloud invoke #{name} \"ping\""
+  end
+
+  def cloud_list
+    contexts = CONFIG.contexts.select { |_n, c| c[:url] && !c[:url].to_s.empty? }
+
+    if contexts.empty?
+      puts 'No cloud (remote) contexts linked.'
+      puts '  link one: aether cloud link <name> <https-url> [token]'
+      return
+    end
+
+    puts format('%-20s %-12s %s', 'NAME', 'AUTH', 'URL')
+    puts '-' * 72
+    contexts.each do |name, c|
+      auth = c[:token] || (c[:token_env] ? "$#{c[:token_env]}" : '-')
+      puts format('%-20s %-12s %s', name, auth, c[:url])
+    end
+  end
+
+  def cloud_unlink
+    name = ARGV.shift
+    contexts = CONFIG.contexts.dup
+
+    if contexts.delete(name)
+      CONFIG.write_contexts(contexts)
+      puts "Unlinked cloud context '#{name}'."
+    else
+      puts "No cloud context named '#{name}'."
+      exit 1
+    end
+  end
+
+  def cloud_invoke
+    name = ARGV.shift
+    prompt = ARGV.join(' ').strip
+    prompt = $stdin.read.strip if prompt.empty? && !$stdin.tty?
+
+    if name.to_s.strip.empty? || prompt.empty?
+      puts 'Usage: aether cloud invoke <name> "prompt"'
+      exit 1
+    end
+
+    result = AetherLink.invoke(name, prompt: prompt)
+    if result[:ok]
+      puts result[:answer] || result[:html] || '(no answer)'
+    else
+      warn "Invoke failed: #{result[:error] || 'unreachable'}"
       exit 1
     end
   end

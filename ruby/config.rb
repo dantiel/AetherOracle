@@ -637,6 +637,9 @@ end
 
       acc[name] = {
         port: (entry[:port] || entry['port'])&.to_i,
+        url: (entry[:url] || entry['url']),
+        token: (entry[:token] || entry['token']),
+        token_env: (entry[:token_env] || entry['token_env']),
         description: (entry[:description] || entry['description']),
         tags: Array(entry[:tags] || entry['tags']).map(&:to_s)
       }.compact
@@ -658,6 +661,9 @@ end
     contexts.map do |name, c|
       lines = ["  - name: #{name.to_s.to_json}"]
       lines << "    port: #{c[:port].to_i}" if c[:port]
+      lines << "    url: #{c[:url].to_s.to_json}" if c[:url] && !c[:url].to_s.empty?
+      lines << "    token: #{c[:token].to_s.to_json}" if c[:token] && !c[:token].to_s.empty?
+      lines << "    token_env: #{c[:token_env].to_s.to_json}" if c[:token_env] && !c[:token_env].to_s.empty?
       if c[:description] && !c[:description].to_s.empty?
         lines << "    description: #{c[:description].to_s.to_json}"
       end
@@ -788,7 +794,8 @@ end
       name: project_name,
       config_path: cfg_path,
       format: cfg_path && File.basename(cfg_path) == '.aether_properties' ? 'properties' : 'yaml',
-      values: values
+      values: values,
+      sources: layers.map { |l| { source: l[:source].to_s, file: l[:file] } }
     }
   end
 
