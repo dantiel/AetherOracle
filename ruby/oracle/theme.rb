@@ -41,12 +41,16 @@ module ÆtherTheme
     'support.class'            => 'Name.Class',
     'support.type'             => 'Keyword.Type',
     'support.constant'         => 'Name.Constant',
+    'support.constant.color'    => 'Name.Other',
+    'support.constant.named-color' => 'Name.Other',
     'constant'                 => 'Name.Constant',
     'constant.numeric'         => 'Literal.Number',
     'constant.language'        => 'Keyword.Constant',
     'constant.character'       => 'Literal.String.Char',
     'constant.symbol'          => 'Literal.String.Symbol',
     'constant.other'           => 'Name.Constant',
+    'constant.other.color'      => 'Name.Other',
+    'constant.other.rgb-value'  => 'Name.Other',
     'number'                   => 'Literal.Number',
     'entity.name.class'        => 'Name.Class',
     'entity.name.function'     => 'Name.Function',
@@ -255,10 +259,15 @@ module ÆtherTheme
   end
 
   def rouge_token_for(scope)
-    token = SCOPE_TOKENS[scope.to_s]
+    scope = scope.to_s
+    # Compound selectors (`meta.property-value support.constant.named-color.css`)
+    # are narrowed by context; the rightmost component is what actually colours.
+    scope = scope.split(/\s+/).last if scope.include?(' ')
+
+    token = SCOPE_TOKENS[scope]
     return Rouge::Token[token] if token
 
-    parts = scope.to_s.split('.')
+    parts = scope.split('.')
     while parts.any?
       parts.pop
       t = SCOPE_TOKENS[parts.join('.')]

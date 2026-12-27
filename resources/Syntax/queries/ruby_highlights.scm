@@ -1,8 +1,20 @@
-(identifier) @variable
+; Ruby highlights — specific patterns FIRST, generic fallback LAST.
+; The tokenizer keeps the *first* capture emitted for a given range
+; (tree-sitter orders overlapping captures by pattern index), so the
+; blanket `(identifier)` fallback must come last to avoid shadowing
+; method names, call sites, parameters and block locals.
 
-((identifier) @function.method
- (#is-not? local))
+; ── Class / module declaration names → entity.name.type.{class,module} ──
+(class name: (constant) @type.definition.class)
+(module name: (constant) @type.definition.module)
 
+; ── Method definitions → entity.name.function ──
+(method name: [(identifier) (constant)] @function.method)
+(singleton_method name: [(identifier) (constant)] @function.method)
+(alias (identifier) @function.method)
+(setter (identifier) @function.method)
+
+; ── Keywords ──
 [
   "alias"
   "and"
@@ -36,32 +48,31 @@
 ((identifier) @keyword
  (#match? @keyword "^(private|protected|public)$"))
 
-(constant) @constructor
-
-; Function calls
-
-"defined?" @function.method.builtin
+; ── Function calls → variable.other.function ──
+"defined?" @function.builtin
 
 (call
-  method: [(identifier) (constant)] @function.method)
+  method: [(identifier) (constant)] @function.call)
 
-((identifier) @function.method.builtin
- (#eq? @function.method.builtin "require"))
+((identifier) @function.builtin
+ (#eq? @function.builtin "require"))
 
-; Function definitions
+; ── Constants ──
+; ALL-CAPS references/assignments → constant.other
+((constant) @constant.other
+ (#match? @constant.other "^[A-Z][A-Z0-9_]*$"))
 
-(alias (identifier) @function.method)
-(setter (identifier) @function.method)
-(method name: [(identifier) (constant)] @function.method)
-(singleton_method name: [(identifier) (constant)] @function.method)
+; CamelCase class references → support.class
+((constant) @support.class
+ (#match? @support.class "^[A-Z]"))
 
-; Identifiers
-
+; ── Instance / class variables → variable.other.readwrite.instance ──
 [
-  (class_variable)
   (instance_variable)
-] @property
+  (class_variable)
+] @variable.other.readwrite.instance
 
+; ── Builtin constants (__FILE__ etc.) ──
 ((identifier) @constant.builtin
  (#match? @constant.builtin "^__(FILE|LINE|ENCODING)__$"))
 
@@ -72,27 +83,27 @@
 (hash_splat_nil
   "**" @operator) @constant.builtin
 
-((constant) @constant
- (#match? @constant "^[A-Z\\d_]+$"))
-
+; ── self / super → variable.language ──
 [
   (self)
   (super)
 ] @variable.builtin
 
-(block_parameter (identifier) @variable.parameter)
-(block_parameters (identifier) @variable.parameter)
+; ── Method parameters → variable.parameter ──
+(method_parameters (identifier) @variable.parameter)
 (destructured_parameter (identifier) @variable.parameter)
 (hash_splat_parameter (identifier) @variable.parameter)
 (lambda_parameters (identifier) @variable.parameter)
-(method_parameters (identifier) @variable.parameter)
 (splat_parameter (identifier) @variable.parameter)
 
 (keyword_parameter name: (identifier) @variable.parameter)
 (optional_parameter name: (identifier) @variable.parameter)
 
-; Literals
+; ── Block parameters → variable.other.block ──
+(block_parameter (identifier) @variable.other.block)
+(block_parameters (identifier) @variable.other.block)
 
+; ── Literals ──
 [
   (string)
   (bare_string)
@@ -101,12 +112,13 @@
   (heredoc_beginning)
 ] @string
 
+; Symbols → constant.other.symbol
 [
   (simple_symbol)
   (delimited_symbol)
   (hash_key_symbol)
   (bare_symbol)
-] @string.special.symbol
+] @constant.other.symbol
 
 (regex) @string.special.regex
 (escape_sequence) @escape
@@ -128,12 +140,11 @@
 
 (comment) @comment
 
-; Operators
-
+; ── Operators ──
 [
-"="
-"=>"
-"->"
+  "="
+  "=>"
+  "->"
 ] @operator
 
 [
@@ -152,3 +163,6 @@
   "%w("
   "%i("
 ] @punctuation.bracket
+
+; ── Fallback identifier → variable.other (LAST, so specific patterns win) ──
+(identifier) @variable.other

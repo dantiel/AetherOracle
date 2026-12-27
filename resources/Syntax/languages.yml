@@ -120,6 +120,26 @@ xml:
   grammar: html
   query: xml
 
+plist:
+  grammar: html
+  query: xml
+
+svg:
+  grammar: html
+  query: xml
+
+xsl:
+  grammar: html
+  query: xml
+
+xsd:
+  grammar: html
+  query: xml
+
+dtd:
+  grammar: html
+  query: xml
+
 # ── C# / C++ (C grammar) ──
 cs:
   grammar: c

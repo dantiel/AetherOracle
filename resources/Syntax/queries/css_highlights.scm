@@ -1,9 +1,42 @@
 (comment) @comment
 
+;; ── Specific selector atoms (parent-context so they win dedup over the
+;;    generic @tag element selector) ──
+(pseudo_element_selector (tag_name) @css-pseudo-element)
+(pseudo_class_selector (class_name) @css-pseudo-class)
+(class_selector (class_name) @css-class)
+(id_name) @css-id
+(attribute_name) @css-attribute
+(namespace_name) @css-namespace
+
+;; ── Element / universal / nesting selectors ──
 (tag_name) @tag
 (nesting_selector) @tag
 (universal_selector) @tag
 
+;; ── Declarations ──
+((property_name) @css-custom-property (#match? @css-custom-property "^--"))
+(property_name) @css-property
+(feature_name) @css-property-media
+
+;; ── Values ──
+(color_value) @css-color
+(function_name) @css-function
+(unit) @css-unit
+((plain_value) @variable (#match? @variable "^--"))
+(attribute_selector (plain_value) @string)
+
+(string_value) @string
+(integer_value) @number
+(float_value) @number
+
+;; ── At-rules & keywords ──
+(important) @keyword
+(at_keyword) @keyword
+(to) @keyword
+(from) @keyword
+
+;; ── Operators ──
 "~" @operator
 ">" @operator
 "+" @operator
@@ -22,43 +55,7 @@
 "not" @operator
 "only" @operator
 
-(attribute_selector (plain_value) @string)
-
-((property_name) @variable
- (#match? @variable "^--"))
-((plain_value) @variable
- (#match? @variable "^--"))
-
-(class_name) @property
-(id_name) @property
-(namespace_name) @property
-(property_name) @property
-(feature_name) @property
-
-(pseudo_element_selector (tag_name) @attribute)
-(pseudo_class_selector (class_name) @attribute)
-(attribute_name) @attribute
-
-(function_name) @function
-
-"@media" @keyword
-"@import" @keyword
-"@charset" @keyword
-"@namespace" @keyword
-"@supports" @keyword
-"@keyframes" @keyword
-(at_keyword) @keyword
-(to) @keyword
-(from) @keyword
-(important) @keyword
-
-(string_value) @string
-(color_value) @string.special
-
-(integer_value) @number
-(float_value) @number
-(unit) @type
-
+;; ── Punctuation ──
 [
   "#"
   ","

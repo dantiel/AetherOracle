@@ -25,7 +25,8 @@ void  ts_bridge_query_delete(void *query);
 uint32_t ts_bridge_query_capture_count(void *query);
 void *ts_bridge_query_cursor_new(void);
 void  ts_bridge_query_cursor_delete(void *cursor);
-void  ts_bridge_query_cursor_exec(void *cursor, void *query, void *node);
+void  ts_bridge_query_cursor_exec(void *cursor, void *query, void *node,
+                                   const char *source, uint32_t source_len);
 bool  ts_bridge_query_cursor_next_capture(void *cursor, uint32_t *match_id_out,
                                            uint32_t *capture_index_out, void **node_out);
 const char *ts_bridge_query_capture_name_for_id(void *query, uint32_t capture_id,
