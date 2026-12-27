@@ -279,13 +279,20 @@ module HorologiumAeternum
 
 
   # Vorfahrtsregeln §6 — run_command-Saum. Kein stehender Watcher: ein einziges
-  # Vor/Nach-mtime-Diff über die eigenen read-stamps. Im Befehlsfenster darf der
-  # Æther nicht Schritt für Schritt beobachten — aber er darf sprechen, wenn ein
-  # bereits gelesener Pfad sich bewegt hat. Reine Erkennung + Meldung; der
-  # veraltete Stempel bleibt bewusst stehen, damit self_check die Wacht bis zum
-  # nächsten Schnitt trägt.
-  def self.read_stamps_snapshot
-    @read_stamps.dup
+  # Vor/Nach-mtime-Diff über die bereits gelesenen Pfade. Vor dem Befehlsfenster
+  # wird die *aktuelle* mtime jedes gelesenen Pfads eingefroren (nicht der
+  # Lese-Stempel); der Diff danach meldet nur, was *dieses* Kommando bewegt hat.
+  # Ein Pfad, der sich schon vorher (seit dem letzten Lesen) bewegt hat, bleibt
+  # hier still — ihn fängt die Selbstkontrolle beim nächsten Schnitt. Reines
+  # Lesen (grep/cat etc.) rührt die mtime nicht an und löst keinen Drift aus.
+  def self.read_paths_mtime_snapshot
+    @read_stamps.each_with_object({}) do |(abs, _stamp), snap|
+      snap[abs] = begin
+        File.mtime(abs)
+      rescue StandardError
+        nil
+      end
+    end
   end
 
 
@@ -293,15 +300,15 @@ module HorologiumAeternum
     return [] unless before
 
     drifted = []
-    before.each do |abs, stamp|
+    before.each do |abs, mtime_before|
       current = begin
         File.mtime(abs)
       rescue StandardError
         nil
       end
-      next if current == stamp
+      next if current == mtime_before
 
-      drifted << { path: abs, read_at: stamp, moved_at: current }
+      drifted << { path: abs, before: mtime_before, after: current }
     end
     drifted
   end

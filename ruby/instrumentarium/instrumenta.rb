@@ -291,8 +291,9 @@ instrument :run_command,
 
   uuid = HorologiumAeternum.command_executing cmd
   cmd_start = Time.now
-  # Saum §6: Einfrieren der eigenen read-stamps vor dem Befehlsfenster.
-  before = HorologiumAeternum.read_stamps_snapshot
+  # Saum §6: Einfrieren der aktuellen mtime aller gelesenen Pfade vor dem
+  # Befehlsfenster — gemeldet wird nur, was dieses Kommando selbst bewegt.
+  before = HorologiumAeternum.read_paths_mtime_snapshot
 
   begin
     project_root = Argonaut.project_root
