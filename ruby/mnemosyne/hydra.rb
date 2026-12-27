@@ -181,6 +181,21 @@ class Mnemosyne
         nil
       end
 
+      # The SQL condition that is true when a head holds *some* durable
+      # conversation — a crash-resume checkpoint (state_json), an in-flight turn
+      # (live_turns), a finished-turn event timeline (session_events), or an
+      # inscribed history entry (entries). Its negation is the canonical "empty
+      # head" test, shared by the purge (which deletes phantoms) and the session
+      # lists (which hide them instead of deleting them).
+      def has_content_sql
+        [
+          "(state_json IS NOT NULL AND state_json != '')",
+          "EXISTS (SELECT 1 FROM live_turns lt WHERE lt.session_id = aether_sessions.session_id)",
+          "EXISTS (SELECT 1 FROM session_events se WHERE se.session_id = aether_sessions.session_id)",
+          "EXISTS (SELECT 1 FROM entries e WHERE e.session_id = aether_sessions.session_id)"
+        ].join(' OR ')
+      end
+
       # Delete every session that holds no durable data whatsoever — no mid-flight
       # resume state (state_json), no in-flight turn (live_turns), no finished-turn
       # timeline (session_events), and no inscribed history (entries). A live head
@@ -193,10 +208,7 @@ class Mnemosyne
       # Deleting them as phantoms orphans a live thread, so they are exempt.
       def purge_empty!(project: nil, exclude: nil)
         conditions = [
-          "(state_json IS NULL OR state_json = '')",
-          "NOT EXISTS (SELECT 1 FROM live_turns lt WHERE lt.session_id = aether_sessions.session_id)",
-          "NOT EXISTS (SELECT 1 FROM session_events se WHERE se.session_id = aether_sessions.session_id)",
-          "NOT EXISTS (SELECT 1 FROM entries e WHERE e.session_id = aether_sessions.session_id)",
+          "NOT (#{has_content_sql})",
           "(status != 'active' OR last_seen < datetime('now', ?))",
           "role != 'editor'"
         ]
@@ -238,7 +250,7 @@ class Mnemosyne
           params << exclude.to_s
         end
         if hide_empty
-          conditions << "state_json IS NOT NULL AND state_json != ''"
+          conditions << "(#{has_content_sql})"
         end
 
         where = conditions.empty? ? '' : "WHERE #{conditions.join(' AND ')}"

@@ -323,6 +323,11 @@ class Oracle
     rescue StandardError => e
       # The turn tore — a sibling eye should not see a stale "operating" head.
       clear_live_turn!
+      # Force-persist the freshest checkpoint so a resume continues at the very
+      # boundary that tore, not one step earlier. The mid-flight pause_state
+      # carries `answer: nil`, which is exactly the torn signature the daemon's
+      # `torn_checkpoint?` recognises — and it survives the daemon's own death.
+      persist_session_state(Thread.current[:pause_state], force: true) if Thread.current[:pause_state]
       Mnemosyne.checkpoint_if_due! if Mnemosyne.respond_to?(:checkpoint_if_due!)
       ErrorHandler.handle_divination_error e, tool_results
     ensure

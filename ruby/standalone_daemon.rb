@@ -506,12 +506,6 @@ class StandaloneDaemon
     'Der vorherige Durchlauf wurde unterbrochen (Zeitüberschreitung, Fehler oder Neustart). ' \
     'Fahre genau an der Abbruchstelle fort und setze die begonnene Arbeit mit den Instrumenta fort — beginne nicht von vorn.'
 
-  # Weave §7 — the woven word a resumed turn receives when the caller sent none.
-  # Tells the model to continue at the tear, never re-run the prompt.
-  DEFAULT_RESUME_REMINDER =
-    'Der vorherige Durchlauf wurde unterbrochen (Zeitüberschreitung, Fehler oder Neustart). ' \
-    'Fahre genau an der Abbruchstelle fort und setze die begonnene Arbeit mit den Instrumenta fort — beginne nicht von vorn.'
-
   def initialize
     @stream = PipeStream.new
     HorologiumAeternum.set_websocket(@stream)
@@ -2127,7 +2121,7 @@ class StandaloneDaemon
       { ok: true, session_id: sid }
     else
       me = Mnemosyne.current_session_id.to_s
-      Mnemosyne.all_sessions(project: $project_root).map do |s|
+      Mnemosyne.all_sessions(project: $project_root, hide_empty: true).map do |s|
         session_view(s).merge(self: s[:session_id].to_s == me)
       end
     end
@@ -2145,11 +2139,13 @@ class StandaloneDaemon
   # turn count derived from its checkpoint. Resumable is the subset that can
   # actually be re-adopted (a row with a non-empty state snapshot).
   def session_roster
+    content = Mnemosyne::Hydra.has_content_sql
     rows = Mnemosyne.db.execute(<<~SQL, [$project_root.to_s])
       SELECT session_id, label, role, project, port, pid, aegis_summary, status,
              started_at, last_seen, state_json, #{AGE_SQL} AS age_seconds
         FROM aether_sessions
        WHERE project = ?
+         AND (#{content})
        ORDER BY last_seen DESC
     SQL
     rows.map { |row| session_explorer_view(row) }
@@ -2262,10 +2258,42 @@ class StandaloneDaemon
     {
       session: view,
       history: history.last(40),
+      timeline: session_timeline(state),
+      torn: torn_checkpoint?(state),
       state_bytes: row['state_json'].to_s.bytesize
     }
   rescue StandardError => e
     { error: "session_inspect failed: #{e.class}: #{e.message}" }
+  end
+
+  # The checkpoint rendered as a conversation timeline: every completed turn plus
+  # any turn still in flight, each with its instrumenta tool calls. Mirrors what
+  # the CLI's /resume-session imports into the chamber, so the native editor can
+  # show the begun prompt + tool calls of a resumed head instead of an empty pane.
+  def session_timeline(state)
+    return [] unless state.is_a?(Hash)
+
+    reconstruct_history_from_state(state, include_tool_calls: true).map do |turn|
+      {
+        prompt: turn[:prompt].to_s,
+        answer: turn[:answer].to_s,
+        in_flight: !!turn[:in_flight],
+        tool_calls: Array(turn[:tool_calls]).map do |tr|
+          tr = tr.transform_keys(&:to_sym) if tr.respond_to?(:transform_keys)
+          name = tr[:name].to_s
+          args = tr[:args]
+          command = if name == 'run_command' && args.is_a?(Hash)
+                      args[:cmd] || args['cmd']
+                    end
+          {
+            name: name,
+            args: args,
+            command: command.to_s,
+            result: (Artificer.respond_to?(:ui_preview) ? Artificer.ui_preview(tr[:result], name: name) : tr[:result]).to_s
+          }
+        end
+      }
+    end
   end
 
   # Permanently remove one head and, when the legacy schema carries the binding,
@@ -2405,49 +2433,10 @@ class StandaloneDaemon
   # written solely on the clean end), so a clean transcript is never mistaken
   # for an in-flight one. The state must also carry a real transcript.
   def torn_checkpoint?(state)
-    state.is_a?(Hash) &&
-      state[:messages].is_a?(Array) && state[:messages].any? &&
-      state[:answer].nil?
-  end
-
-  # The user's fresh word for a resumed turn: the explicit prompt wins; else the
-  # last user message of the wire that is not already the torn transcript's own
-  # tail. nil means "pure continue" (weiterweben) — no new prompt, only the
-  # woven reminder.
-  def fresh_user_prompt(args, resumed_messages)
-    explicit = (args['message'] || args['prompt']).to_s.strip
-    return explicit unless explicit.empty?
-    last_resumed = last_user_text(resumed_messages)
-    candidate = nil
-    Array(args['messages']).reverse_each do |m|
-      next unless m.is_a?(Hash) && m['role'].to_s == 'user'
-      candidate = m['content'].to_s.strip
-      break
-    end
-    return nil if candidate.nil? || candidate.empty?
-    return nil if candidate == last_resumed
-    candidate
-  end
-
-  def last_user_text(messages)
-    Array(messages).reverse_each do |m|
-      next unless m.is_a?(Hash)
-      role = m[:role] || m['role']
-      next unless role.to_s == 'user'
-      text = (m[:content] || m['content']).to_s.strip
-      return text unless text.empty?
-    end
-    nil
-  end
-
-  # Weave §7 — a persisted checkpoint is resumable only when it is the torn half
-  # of a turn: `answer` stays nil through every mid-flight snapshot (it is
-  # written solely on the clean end), so a clean transcript is never mistaken
-  # for an in-flight one. The state must also carry a real transcript.
-  def torn_checkpoint?(state)
-    state.is_a?(Hash) &&
-      state[:messages].is_a?(Array) && state[:messages].any? &&
-      state[:answer].nil?
+    return false unless state.is_a?(Hash)
+    messages = state[:messages] || state['messages']
+    answer = state.key?(:answer) ? state[:answer] : state['answer']
+    messages.is_a?(Array) && messages.any? && answer.nil?
   end
 
   # The user's fresh word for a resumed turn: the explicit prompt wins; else the
